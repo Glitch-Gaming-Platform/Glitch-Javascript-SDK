@@ -2,17 +2,31 @@ class Storage {
   private static rootDomain: string = '';
   private static data: { [key: string]: any } = {};
 
+  // Non-sensitive display keys shared with other glitch.fun subdomains through a
+  // JS-readable root-domain cookie. The login token, its expiry and the email
+  // are deliberately NOT here: any subdomain (including uploaded games on
+  // games.glitch.fun) could read or plant them. Sign-in is shared through the
+  // API's HttpOnly glitch_session cookie instead (see Session.fetchSharedSession).
   private static crossDomainKeys = new Set([
-    'glitch_auth_token',
-    'glitch_token_expiry',
     'user_id',
     'user_first_name',
     'user_last_name',
     'username',
-    'email',
     'session_id',
     'community_id',
   ]);
+
+  // Never written to or read from document.cookie. Kept in memory and
+  // host-only browser storage.
+  private static sessionKeys = new Set([
+    'glitch_auth_token',
+    'glitch_token_expiry',
+    'email',
+  ]);
+
+  public static isSessionKey(key: string): boolean {
+    return Storage.sessionKeys.has(key);
+  }
 
   public static setRootDomain(rootDomain: string) {
     Storage.rootDomain = rootDomain;
@@ -39,6 +53,12 @@ class Storage {
           window.sessionStorage.setItem(Storage.getStorageKey(key), serializedValue);
         } catch (e) {}
       }
+    }
+
+    // Session keys never go into a cookie; clear any legacy JS-readable copy.
+    if (Storage.isSessionKey(key)) {
+      Storage.eraseCookie(key);
+      return;
     }
 
     // Important: shared session keys must be written to a root-domain cookie.
@@ -75,12 +95,15 @@ class Storage {
       }
     }
 
-    try {
-      const cookieValue = Storage.getCookie(key);
-      if (cookieValue !== null && cookieValue !== undefined && cookieValue !== 'null') {
-        return cookieValue;
-      }
-    } catch (e) {}
+    // A cookie is never a source for session keys: another subdomain may have planted it.
+    if (!Storage.isSessionKey(key)) {
+      try {
+        const cookieValue = Storage.getCookie(key);
+        if (cookieValue !== null && cookieValue !== undefined && cookieValue !== 'null') {
+          return cookieValue;
+        }
+      } catch (e) {}
+    }
 
     return Storage.data[key];
   }
@@ -122,6 +145,18 @@ class Storage {
 
       document.cookie =
         `${name}=${encodedValue}${expires}; Path=/; Domain=${Storage.rootDomain}; SameSite=Lax; Secure`;
+    }
+  }
+
+  /**
+   * Read a token left in a JS-readable cookie by an older SDK, for the one-time
+   * exchange in Session.upgradeLegacySession(). Not used for normal reads.
+   */
+  public static readLegacyCookie(name: string): any {
+    try {
+      return Storage.getCookie(name);
+    } catch (e) {
+      return null;
     }
   }
 
