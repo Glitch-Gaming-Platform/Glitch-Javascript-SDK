@@ -23745,6 +23745,9 @@ var Requests = /** @class */ (function () {
 var Storage = /** @class */ (function () {
     function Storage() {
     }
+    Storage.isSessionKey = function (key) {
+        return Storage.sessionKeys.has(key);
+    };
     Storage.setRootDomain = function (rootDomain) {
         Storage.rootDomain = rootDomain;
     };
@@ -23768,6 +23771,11 @@ var Storage = /** @class */ (function () {
                 }
                 catch (e) { }
             }
+        }
+        // Session keys never go into a cookie; clear any legacy JS-readable copy.
+        if (Storage.isSessionKey(key)) {
+            Storage.eraseCookie(key);
+            return;
         }
         // Important: shared session keys must be written to a root-domain cookie.
         if (Storage.shouldShareAcrossSubdomains(key)) {
@@ -23806,13 +23814,16 @@ var Storage = /** @class */ (function () {
                 catch (e) { }
             }
         }
-        try {
-            var cookieValue = Storage.getCookie(key);
-            if (cookieValue !== null && cookieValue !== undefined && cookieValue !== 'null') {
-                return cookieValue;
+        // A cookie is never a source for session keys: another subdomain may have planted it.
+        if (!Storage.isSessionKey(key)) {
+            try {
+                var cookieValue = Storage.getCookie(key);
+                if (cookieValue !== null && cookieValue !== undefined && cookieValue !== 'null') {
+                    return cookieValue;
+                }
             }
+            catch (e) { }
         }
-        catch (e) { }
         return Storage.data[key];
     };
     Storage.setAuthToken = function (token) {
@@ -23845,6 +23856,18 @@ var Storage = /** @class */ (function () {
             var encodedValue = encodeURIComponent(JSON.stringify(value));
             document.cookie =
                 "".concat(name, "=").concat(encodedValue).concat(expires, "; Path=/; Domain=").concat(Storage.rootDomain, "; SameSite=Lax; Secure");
+        }
+    };
+    /**
+     * Read a token left in a JS-readable cookie by an older SDK, for the one-time
+     * exchange in Session.upgradeLegacySession(). Not used for normal reads.
+     */
+    Storage.readLegacyCookie = function (name) {
+        try {
+            return Storage.getCookie(name);
+        }
+        catch (e) {
+            return null;
         }
     };
     Storage.getCookie = function (name) {
@@ -23891,16 +23914,25 @@ var Storage = /** @class */ (function () {
     };
     Storage.rootDomain = '';
     Storage.data = {};
+    // Non-sensitive display keys shared with other glitch.fun subdomains through a
+    // JS-readable root-domain cookie. The login token, its expiry and the email
+    // are deliberately NOT here: any subdomain (including uploaded games on
+    // games.glitch.fun) could read or plant them. Sign-in is shared through the
+    // API's HttpOnly glitch_session cookie instead (see Session.fetchSharedSession).
     Storage.crossDomainKeys = new Set([
-        'glitch_auth_token',
-        'glitch_token_expiry',
         'user_id',
         'user_first_name',
         'user_last_name',
         'username',
-        'email',
         'session_id',
         'community_id',
+    ]);
+    // Never written to or read from document.cookie. Kept in memory and
+    // host-only browser storage.
+    Storage.sessionKeys = new Set([
+        'glitch_auth_token',
+        'glitch_token_expiry',
+        'email',
     ]);
     return Storage;
 }());
@@ -40341,6 +40373,50 @@ var Preorders = /** @class */ (function () {
     return Preorders;
 }());
 
+var DiscountsRoute = /** @class */ (function () {
+    function DiscountsRoute() {
+    }
+    DiscountsRoute.routes = {
+        list: { url: '/titles/{title_id}/discounts', method: HTTP_METHODS.GET },
+        create: { url: '/titles/{title_id}/discounts', method: HTTP_METHODS.POST },
+        update: { url: '/titles/{title_id}/discounts/{discount_id}', method: HTTP_METHODS.PUT },
+        end: { url: '/titles/{title_id}/discounts/{discount_id}/end', method: HTTP_METHODS.POST },
+        audienceEstimate: { url: '/titles/{title_id}/discounts/audience-estimate', method: HTTP_METHODS.GET },
+        previewEmail: { url: '/titles/{title_id}/discounts/preview-email', method: HTTP_METHODS.POST },
+    };
+    return DiscountsRoute;
+}());
+
+var Discounts = /** @class */ (function () {
+    function Discounts() {
+    }
+    /** Eligibility, cooldown, the running and scheduled sale, and past sales with results. */
+    Discounts.list = function (title_id, options) {
+        return Requests.processRoute(DiscountsRoute.routes.list, undefined, { title_id: title_id }, undefined, options);
+    };
+    /** Start a sale now or schedule it. Emails players once and starts the 2-month cooldown. */
+    Discounts.create = function (title_id, data, options) {
+        return Requests.processRoute(DiscountsRoute.routes.create, data, { title_id: title_id }, undefined, options);
+    };
+    /** Change a sale that hasn't started. */
+    Discounts.update = function (title_id, discount_id, data, options) {
+        return Requests.processRoute(DiscountsRoute.routes.update, data, { title_id: title_id, discount_id: discount_id }, undefined, options);
+    };
+    /** Cancel a scheduled sale or end a running one now. */
+    Discounts.end = function (title_id, discount_id, options) {
+        return Requests.processRoute(DiscountsRoute.routes.end, {}, { title_id: title_id, discount_id: discount_id }, undefined, options);
+    };
+    /** How many players the email would reach (a count only). */
+    Discounts.audienceEstimate = function (title_id, params, options) {
+        return Requests.processRoute(DiscountsRoute.routes.audienceEstimate, undefined, { title_id: title_id }, params, options);
+    };
+    /** Send the sale email to yourself (5 an hour). */
+    Discounts.previewEmail = function (title_id, data, options) {
+        return Requests.processRoute(DiscountsRoute.routes.previewEmail, data, { title_id: title_id }, undefined, options);
+    };
+    return Discounts;
+}());
+
 /** Generate a 256-bit browser nonce. Fails closed without secure Web Crypto. */
 function createMicrotransactionNonce() {
     var _a;
@@ -48523,6 +48599,169 @@ var Session = /** @class */ (function () {
         Storage.set(Session._email_key, data.email);
         Config.setAuthToken(data.token.access_token);
     };
+    Session.sessionUrl = function (path) {
+        if (path === void 0) { path = ''; }
+        var base = Config.getBaseUrl();
+        if (!base) {
+            throw new Error('Glitch base URL is not configured.');
+        }
+        return "".concat(String(base).replace(/\/+$/, ''), "/auth/session").concat(path);
+    };
+    Session.sessionRequest = function (path, method, token, body) {
+        return __awaiter$1(this, void 0, void 0, function () {
+            var headers, response, data;
+            var _a;
+            return __generator(this, function (_b) {
+                switch (_b.label) {
+                    case 0:
+                        if (typeof fetch !== 'function') {
+                            throw new Error('fetch is not available in this environment.');
+                        }
+                        headers = (_a = {
+                                Accept: 'application/json'
+                            },
+                            _a[Session.CLIENT_HEADER] = '1',
+                            _a);
+                        if (token)
+                            headers.Authorization = "Bearer ".concat(token);
+                        if (body !== undefined)
+                            headers['Content-Type'] = 'application/json';
+                        return [4 /*yield*/, fetch(Session.sessionUrl(path), {
+                                method: method,
+                                credentials: 'include',
+                                cache: 'no-store',
+                                headers: headers,
+                                body: body === undefined ? undefined : JSON.stringify(body),
+                            })];
+                    case 1:
+                        response = _b.sent();
+                        data = null;
+                        _b.label = 2;
+                    case 2:
+                        _b.trys.push([2, 4, , 5]);
+                        return [4 /*yield*/, response.json()];
+                    case 3:
+                        data = _b.sent();
+                        return [3 /*break*/, 5];
+                    case 4:
+                        _b.sent();
+                        data = null;
+                        return [3 /*break*/, 5];
+                    case 5: return [2 /*return*/, { ok: response.ok, status: response.status, data: data }];
+                }
+            });
+        });
+    };
+    Session.sessionUser = function (result) {
+        var _a, _b;
+        var user = (_a = result === null || result === void 0 ? void 0 : result.data) === null || _a === void 0 ? void 0 : _a.data;
+        return (result === null || result === void 0 ? void 0 : result.ok) && typeof ((_b = user === null || user === void 0 ? void 0 : user.token) === null || _b === void 0 ? void 0 : _b.access_token) === 'string' && user.token.access_token ? user : null;
+    };
+    /**
+     * Load sign-in from the HttpOnly `glitch_session` cookie shared across
+     * glitch.fun subdomains: `GET /auth/session` with credentials. On success the
+     * token is stored (memory and host-only storage, never a cookie) and the
+     * user is returned. Returns null when there is no session (401/400). Throws
+     * when the endpoint refuses this origin (403) or is unreachable.
+     */
+    Session.fetchSharedSession = function () {
+        return __awaiter$1(this, void 0, void 0, function () {
+            var result, user;
+            return __generator(this, function (_a) {
+                switch (_a.label) {
+                    case 0: return [4 /*yield*/, Session.sessionRequest('', 'GET')];
+                    case 1:
+                        result = _a.sent();
+                        user = Session.sessionUser(result);
+                        if (user) {
+                            Session.processAuthentication(user);
+                            return [2 /*return*/, user];
+                        }
+                        if (result.status === 401 || result.status === 400) {
+                            return [2 /*return*/, null];
+                        }
+                        throw new Error("Glitch shared session unavailable (".concat(result.status, ")."));
+                }
+            });
+        });
+    };
+    /**
+     * After a login on a trusted origin, exchange its bearer token (once) for
+     * the HttpOnly session cookie: `POST /auth/session/upgrade`. Returns true
+     * when the cookie was set.
+     */
+    Session.establishSharedSession = function (token) {
+        if (token === void 0) { token = Storage.getAuthToken(); }
+        return __awaiter$1(this, void 0, void 0, function () {
+            var result;
+            return __generator(this, function (_a) {
+                switch (_a.label) {
+                    case 0:
+                        if (!token)
+                            return [2 /*return*/, false];
+                        return [4 /*yield*/, Session.sessionRequest('/upgrade', 'POST', token, {})];
+                    case 1:
+                        result = _a.sent();
+                        return [2 /*return*/, Session.sessionUser(result) !== null];
+                }
+            });
+        });
+    };
+    /**
+     * One-time migration: exchange a token an older SDK left in a JS-readable
+     * cookie for the HttpOnly session (the old token is revoked), then erase
+     * the old cookies. Returns the user, or null when there was nothing to
+     * migrate or the old token was rejected.
+     */
+    Session.upgradeLegacySession = function () {
+        return __awaiter$1(this, void 0, void 0, function () {
+            var legacy, result, user;
+            return __generator(this, function (_a) {
+                switch (_a.label) {
+                    case 0:
+                        legacy = Storage.readLegacyCookie('glitch_auth_token');
+                        if (typeof legacy !== 'string' || !legacy || legacy === 'null') {
+                            return [2 /*return*/, null];
+                        }
+                        return [4 /*yield*/, Session.sessionRequest('/upgrade', 'POST', legacy, { legacy: true })];
+                    case 1:
+                        result = _a.sent();
+                        ['glitch_auth_token', 'glitch_token_expiry', 'email'].forEach(function (key) { return Storage.eraseCookie(key); });
+                        user = Session.sessionUser(result);
+                        if (user) {
+                            Session.processAuthentication(user);
+                        }
+                        return [2 /*return*/, user];
+                }
+            });
+        });
+    };
+    /**
+     * Sign out everywhere on glitch.fun: revoke the HttpOnly session and the
+     * current bearer token (`POST /auth/session/logout`), then clear local state.
+     */
+    Session.signOutSharedSession = function () {
+        return __awaiter$1(this, void 0, void 0, function () {
+            var token;
+            return __generator(this, function (_a) {
+                switch (_a.label) {
+                    case 0:
+                        token = Storage.getAuthToken();
+                        _a.label = 1;
+                    case 1:
+                        _a.trys.push([1, , 3, 4]);
+                        return [4 /*yield*/, Session.sessionRequest('/logout', 'POST', token, {})];
+                    case 2:
+                        _a.sent();
+                        return [3 /*break*/, 4];
+                    case 3:
+                        Session.end();
+                        return [7 /*endfinally*/];
+                    case 4: return [2 /*return*/];
+                }
+            });
+        });
+    };
     /**
      * Generate a tracking token for analytics collection
      * @param titleId The title ID to generate token for
@@ -48553,6 +48792,12 @@ var Session = /** @class */ (function () {
     Session._last_name_key = 'user_last_name';
     Session._username_key = 'username';
     Session._email_key = 'email';
+    /**
+     * Header every request authenticated by the HttpOnly session cookie must
+     * carry. It forces a CORS preflight, which the API only passes for trusted
+     * origins (www.glitch.fun, community subdomains, ps-* hosts).
+     */
+    Session.CLIENT_HEADER = 'X-Glitch-Client';
     return Session;
 }());
 
@@ -48935,6 +49180,7 @@ var Glitch = /** @class */ (function () {
         GameDesign: GameDesign,
         Microtransactions: Microtransactions,
         Preorders: Preorders,
+        Discounts: Discounts,
     };
     Glitch.util = {
         Requests: Requests,

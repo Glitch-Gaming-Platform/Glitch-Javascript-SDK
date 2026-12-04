@@ -13372,6 +13372,145 @@ declare class Preorders {
     static mcpOperation<T = unknown>(title_id: string, operation: string, argumentsData?: Record<string, unknown>, options?: PreorderRequestOptions): AxiosPromise<Response<T>>;
 }
 
+/**
+ * Game discounts: a sale on the premium price and/or every in-game item.
+ * More than 20% off (21-90%), 1 to 14 days, starting now or up to 60 days ahead,
+ * one per game every 2 months. Players are emailed once when the sale starts.
+ */
+type DiscountState = 'upcoming' | 'active' | 'ended' | 'cancelled';
+type DiscountEmailAudience = 'players' | 'players_and_wishlisters';
+type DiscountEmailStatus = 'pending' | 'sending' | 'sent' | 'skipped' | 'failed' | 'not_requested';
+interface DiscountRequestOptions extends Pick<AxiosRequestConfig, 'signal' | 'timeout' | 'headers'> {
+}
+interface DiscountInput {
+    premium_percent_off?: number | null;
+    microtransactions_percent_off?: number | null;
+    start?: 'now' | 'scheduled';
+    starts_at?: string | null;
+    days: number;
+    email_enabled?: boolean;
+    /** players_and_wishlisters is accepted once Glitch turns the wishlist audience on. */
+    email_audience?: DiscountEmailAudience;
+}
+interface GameDiscount {
+    id: string;
+    title_id: string;
+    state: DiscountState;
+    premium_percent_off: number | null;
+    microtransactions_percent_off: number | null;
+    premium: {
+        percent_off: number;
+        original_price: string;
+        price: string;
+    } | null;
+    starts_at: string;
+    ends_at: string;
+    days: number;
+    cancelled_at: string | null;
+    email_enabled: boolean;
+    email_audience: DiscountEmailAudience;
+    email_status: DiscountEmailStatus;
+    email_skip_reason: string | null;
+    email_recipient_count: number;
+    email_sent_count: number;
+    email_started_at: string | null;
+    email_finished_at: string | null;
+    created_via: 'dashboard' | 'mcp';
+    created_at: string | null;
+    results?: {
+        emails: {
+            queued: number;
+            sent: number;
+            skipped: number;
+            failed: number;
+        };
+        premium_purchases: number;
+        premium_revenue: string;
+        gifts: number;
+        in_game_orders: number;
+    } | null;
+}
+interface DiscountEligibility {
+    eligible: boolean;
+    reasons: {
+        code: string;
+        message: string;
+    }[];
+    premium: {
+        eligible: boolean;
+        reason: string | null;
+        reference_price?: string;
+    };
+    microtransactions: {
+        eligible: boolean;
+        reason: string | null;
+        product_count: number;
+        sample_products?: {
+            name: string;
+            currency: string;
+            amount_minor: number;
+        }[];
+    };
+    next_eligible_at: string | null;
+    limits: {
+        min_percent: number;
+        max_percent: number;
+        max_days: number;
+        cooldown_months: number;
+        max_schedule_ahead_days: number;
+        min_discounted_premium_price: number;
+    };
+    email: {
+        available: boolean;
+        wishlist_audience_available: boolean;
+    };
+}
+interface DiscountOverview {
+    eligibility: DiscountEligibility;
+    active: GameDiscount | null;
+    upcoming: GameDiscount | null;
+    history: GameDiscount[];
+}
+/** The `discount` block on a game in public API responses while a sale runs. */
+interface PublicGameDiscount {
+    id: string;
+    starts_at: string;
+    ends_at: string;
+    premium: {
+        percent_off: number;
+        original_price: string;
+        price: string;
+    } | null;
+    microtransactions: {
+        percent_off: number;
+    } | null;
+}
+declare class Discounts {
+    /** Eligibility, cooldown, the running and scheduled sale, and past sales with results. */
+    static list(title_id: string, options?: DiscountRequestOptions): AxiosPromise<Response<DiscountOverview>>;
+    /** Start a sale now or schedule it. Emails players once and starts the 2-month cooldown. */
+    static create(title_id: string, data: DiscountInput, options?: DiscountRequestOptions): AxiosPromise<Response<GameDiscount>>;
+    /** Change a sale that hasn't started. */
+    static update(title_id: string, discount_id: string, data: Partial<DiscountInput>, options?: DiscountRequestOptions): AxiosPromise<Response<GameDiscount>>;
+    /** Cancel a scheduled sale or end a running one now. */
+    static end(title_id: string, discount_id: string, options?: DiscountRequestOptions): AxiosPromise<Response<GameDiscount>>;
+    /** How many players the email would reach (a count only). */
+    static audienceEstimate(title_id: string, params?: {
+        audience?: DiscountEmailAudience;
+        premium_only?: boolean | 0 | 1;
+    }, options?: DiscountRequestOptions): AxiosPromise<Response<{
+        audience: DiscountEmailAudience;
+        count: number;
+        wishlist_audience_available: boolean;
+    }>>;
+    /** Send the sale email to yourself (5 an hour). */
+    static previewEmail(title_id: string, data: Pick<DiscountInput, 'premium_percent_off' | 'microtransactions_percent_off'> & {
+        days?: number;
+    }, options?: DiscountRequestOptions): AxiosPromise<Response<{
+        sent_to: string;
+    }>>;
+}
+
 /** A one-time notification, never a receipt or authorization to grant goods. */
 interface MicrotransactionPurchaseMessage {
     type: 'glitch.microtransaction.updated';
@@ -13602,6 +13741,41 @@ declare class Session {
         username: string;
     }): void;
     /**
+     * Header every request authenticated by the HttpOnly session cookie must
+     * carry. It forces a CORS preflight, which the API only passes for trusted
+     * origins (www.glitch.fun, community subdomains, ps-* hosts).
+     */
+    static readonly CLIENT_HEADER = "X-Glitch-Client";
+    private static sessionUrl;
+    private static sessionRequest;
+    private static sessionUser;
+    /**
+     * Load sign-in from the HttpOnly `glitch_session` cookie shared across
+     * glitch.fun subdomains: `GET /auth/session` with credentials. On success the
+     * token is stored (memory and host-only storage, never a cookie) and the
+     * user is returned. Returns null when there is no session (401/400). Throws
+     * when the endpoint refuses this origin (403) or is unreachable.
+     */
+    static fetchSharedSession(): Promise<any | null>;
+    /**
+     * After a login on a trusted origin, exchange its bearer token (once) for
+     * the HttpOnly session cookie: `POST /auth/session/upgrade`. Returns true
+     * when the cookie was set.
+     */
+    static establishSharedSession(token?: string | null): Promise<boolean>;
+    /**
+     * One-time migration: exchange a token an older SDK left in a JS-readable
+     * cookie for the HttpOnly session (the old token is revoked), then erase
+     * the old cookies. Returns the user, or null when there was nothing to
+     * migrate or the old token was rejected.
+     */
+    static upgradeLegacySession(): Promise<any | null>;
+    /**
+     * Sign out everywhere on glitch.fun: revoke the HttpOnly session and the
+     * current bearer token (`POST /auth/session/logout`), then clear local state.
+     */
+    static signOutSharedSession(): Promise<void>;
+    /**
      * Generate a tracking token for analytics collection
      * @param titleId The title ID to generate token for
      * @param secret The secret key (should match server config)
@@ -13615,6 +13789,8 @@ declare class Storage {
     private static rootDomain;
     private static data;
     private static crossDomainKeys;
+    private static sessionKeys;
+    static isSessionKey(key: string): boolean;
     static setRootDomain(rootDomain: string): void;
     private static getStorageKey;
     private static shouldShareAcrossSubdomains;
@@ -13624,6 +13800,11 @@ declare class Storage {
     static getAuthToken(): string | null;
     static eraseCookie(name: string): void;
     private static setCookie;
+    /**
+     * Read a token left in a JS-readable cookie by an older SDK, for the one-time
+     * exchange in Session.upgradeLegacySession(). Not used for normal reads.
+     */
+    static readLegacyCookie(name: string): any;
     private static getCookie;
     static setTokenExpiry(expiresInSeconds: number): void;
     static getTokenExpiry(): number | null;
@@ -13904,6 +14085,7 @@ declare class Glitch {
         GameDesign: typeof GameDesign;
         Microtransactions: typeof Microtransactions;
         Preorders: typeof Preorders;
+        Discounts: typeof Discounts;
     };
     static util: {
         Requests: typeof Requests;
@@ -13993,4 +14175,4 @@ declare class Glitch {
     };
 }
 
-export { type AegisInstallValidation, type AegisLicenseDetail, type AegisLicenseType, type FestivalApplicationInput, type FestivalApplicationState, type FestivalConversation, type FestivalMediaUpload, type FestivalNetworkingFilters, type FestivalNetworkingProfile, type FestivalNetworkingResponse, type FestivalNetworkingSettings, type FestivalPost, type FestivalPostInput, type FestivalPostKind, type FestivalPostState, type FestivalPreferences, type FestivalReportInput, type FestivalRequestOptions, type FestivalWorkType, type GameAccessPolicy, type GameMonetizationSettings, type GamePurchaseType, type HostedPreorderCatalog, type HostedPreorderPaymentState, type HostedPreorderRestoreInput, type HostedPreorderSession, type HostedPreorderSessionInput, type MicrotransactionAbility, type MicrotransactionBranding, type MicrotransactionBridge, type MicrotransactionBridgeOptions, type MicrotransactionCapabilities, type MicrotransactionCatalog, type MicrotransactionCatalogFilter, type MicrotransactionCheckoutInput, type MicrotransactionCheckoutResult, type MicrotransactionCheckoutSession, type MicrotransactionCheckoutSessionInput, type MicrotransactionConsumeInput, type MicrotransactionCreatedCheckoutSession, type MicrotransactionCurrency, type MicrotransactionDelivery, type MicrotransactionDeliveryListFilters, type MicrotransactionDeliveryResult, type MicrotransactionDeliverySettings, type MicrotransactionDeliverySettingsInput, type MicrotransactionDeliveryStatus, type MicrotransactionEarnings, type MicrotransactionEntitlement, type MicrotransactionEnvironment, type MicrotransactionEnvironmentFilter, type MicrotransactionError, type MicrotransactionErrorCode, type MicrotransactionFramePolicy, type MicrotransactionFulfillmentStatus, type MicrotransactionGrant, type MicrotransactionGrantUsage, type MicrotransactionGrantUsageStatus, type MicrotransactionHandoff, type MicrotransactionHandoffClaim, type MicrotransactionHandoffClaimInput, type MicrotransactionLegacyConfirmation, type MicrotransactionManagementListFilters, type MicrotransactionMedia, type MicrotransactionMyPurchases, type MicrotransactionMyPurchasesFilters, type MicrotransactionOperation, type MicrotransactionOperationCapability, type MicrotransactionOrder, type MicrotransactionOrderDetail, type MicrotransactionOrderListFilters, type MicrotransactionOverlay, type MicrotransactionOverlayOptions, type MicrotransactionPaymentStatus, type MicrotransactionPayout, type MicrotransactionPayoutListFilters, type MicrotransactionPayoutStatus, type MicrotransactionPlayerPurchase, type MicrotransactionPrice, type MicrotransactionProduct, type MicrotransactionProductInput, type MicrotransactionProductListFilters, type MicrotransactionProductStatus, type MicrotransactionProductType, type MicrotransactionProvider, type MicrotransactionProviderConfiguration, type MicrotransactionProviderInput, type MicrotransactionProviderName, type MicrotransactionProviderOnboarding, type MicrotransactionProviderOnboardingInput, type MicrotransactionProviderSku, type MicrotransactionPurchaseInput, type MicrotransactionPurchaseMessage, type MicrotransactionPurchasePagination, type MicrotransactionQuote, type MicrotransactionReadiness, type MicrotransactionReadyMessage, type MicrotransactionRefund, type MicrotransactionRefundInput, type MicrotransactionRefundListFilters, type MicrotransactionRefundRecord, type MicrotransactionRefundRequest, type MicrotransactionRefundStatus, type MicrotransactionRelatedListFilters, type MicrotransactionRequestOptions, type MicrotransactionResponse, type MicrotransactionRestoreBridgeOptions, type MicrotransactionSessionOptions, type MicrotransactionSettings, type MicrotransactionSettingsInput, type MicrotransactionTaxCollection, type MicrotransactionVerifiedSession, type PreorderAdminOrderAction, type PreorderAdminOrderFilters, type PreorderCatalog, type PreorderDerivedState, type PreorderFulfillmentStatus, type PreorderFulfillmentType, type PreorderInventory, type PreorderOffer, type PreorderOfferInput, type PreorderOfferStatus, type PreorderOrder, type PreorderPaymentStatus, type PreorderPrice, type PreorderPurchaseInput, type PreorderReadiness, type PreorderReadinessIssue, type PreorderRequestOptions, type PreorderSettings, createMicrotransactionBridge, createMicrotransactionNonce, createMicrotransactionRestoreBridge, Glitch as default, openMicrotransactionOverlay, openMicrotransactionRestoreOverlay };
+export { type AegisInstallValidation, type AegisLicenseDetail, type AegisLicenseType, type DiscountEligibility, type DiscountEmailAudience, type DiscountEmailStatus, type DiscountInput, type DiscountOverview, type DiscountRequestOptions, type DiscountState, type FestivalApplicationInput, type FestivalApplicationState, type FestivalConversation, type FestivalMediaUpload, type FestivalNetworkingFilters, type FestivalNetworkingProfile, type FestivalNetworkingResponse, type FestivalNetworkingSettings, type FestivalPost, type FestivalPostInput, type FestivalPostKind, type FestivalPostState, type FestivalPreferences, type FestivalReportInput, type FestivalRequestOptions, type FestivalWorkType, type GameAccessPolicy, type GameDiscount, type GameMonetizationSettings, type GamePurchaseType, type HostedPreorderCatalog, type HostedPreorderPaymentState, type HostedPreorderRestoreInput, type HostedPreorderSession, type HostedPreorderSessionInput, type MicrotransactionAbility, type MicrotransactionBranding, type MicrotransactionBridge, type MicrotransactionBridgeOptions, type MicrotransactionCapabilities, type MicrotransactionCatalog, type MicrotransactionCatalogFilter, type MicrotransactionCheckoutInput, type MicrotransactionCheckoutResult, type MicrotransactionCheckoutSession, type MicrotransactionCheckoutSessionInput, type MicrotransactionConsumeInput, type MicrotransactionCreatedCheckoutSession, type MicrotransactionCurrency, type MicrotransactionDelivery, type MicrotransactionDeliveryListFilters, type MicrotransactionDeliveryResult, type MicrotransactionDeliverySettings, type MicrotransactionDeliverySettingsInput, type MicrotransactionDeliveryStatus, type MicrotransactionEarnings, type MicrotransactionEntitlement, type MicrotransactionEnvironment, type MicrotransactionEnvironmentFilter, type MicrotransactionError, type MicrotransactionErrorCode, type MicrotransactionFramePolicy, type MicrotransactionFulfillmentStatus, type MicrotransactionGrant, type MicrotransactionGrantUsage, type MicrotransactionGrantUsageStatus, type MicrotransactionHandoff, type MicrotransactionHandoffClaim, type MicrotransactionHandoffClaimInput, type MicrotransactionLegacyConfirmation, type MicrotransactionManagementListFilters, type MicrotransactionMedia, type MicrotransactionMyPurchases, type MicrotransactionMyPurchasesFilters, type MicrotransactionOperation, type MicrotransactionOperationCapability, type MicrotransactionOrder, type MicrotransactionOrderDetail, type MicrotransactionOrderListFilters, type MicrotransactionOverlay, type MicrotransactionOverlayOptions, type MicrotransactionPaymentStatus, type MicrotransactionPayout, type MicrotransactionPayoutListFilters, type MicrotransactionPayoutStatus, type MicrotransactionPlayerPurchase, type MicrotransactionPrice, type MicrotransactionProduct, type MicrotransactionProductInput, type MicrotransactionProductListFilters, type MicrotransactionProductStatus, type MicrotransactionProductType, type MicrotransactionProvider, type MicrotransactionProviderConfiguration, type MicrotransactionProviderInput, type MicrotransactionProviderName, type MicrotransactionProviderOnboarding, type MicrotransactionProviderOnboardingInput, type MicrotransactionProviderSku, type MicrotransactionPurchaseInput, type MicrotransactionPurchaseMessage, type MicrotransactionPurchasePagination, type MicrotransactionQuote, type MicrotransactionReadiness, type MicrotransactionReadyMessage, type MicrotransactionRefund, type MicrotransactionRefundInput, type MicrotransactionRefundListFilters, type MicrotransactionRefundRecord, type MicrotransactionRefundRequest, type MicrotransactionRefundStatus, type MicrotransactionRelatedListFilters, type MicrotransactionRequestOptions, type MicrotransactionResponse, type MicrotransactionRestoreBridgeOptions, type MicrotransactionSessionOptions, type MicrotransactionSettings, type MicrotransactionSettingsInput, type MicrotransactionTaxCollection, type MicrotransactionVerifiedSession, type PreorderAdminOrderAction, type PreorderAdminOrderFilters, type PreorderCatalog, type PreorderDerivedState, type PreorderFulfillmentStatus, type PreorderFulfillmentType, type PreorderInventory, type PreorderOffer, type PreorderOfferInput, type PreorderOfferStatus, type PreorderOrder, type PreorderPaymentStatus, type PreorderPrice, type PreorderPurchaseInput, type PreorderReadiness, type PreorderReadinessIssue, type PreorderRequestOptions, type PreorderSettings, type PublicGameDiscount, createMicrotransactionBridge, createMicrotransactionNonce, createMicrotransactionRestoreBridge, Glitch as default, openMicrotransactionOverlay, openMicrotransactionRestoreOverlay };
