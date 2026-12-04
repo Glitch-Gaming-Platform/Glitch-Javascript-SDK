@@ -63,8 +63,10 @@ import {Hosting} from './api';
 import {GameDesign} from './api';
 import {Microtransactions} from './api';
 import {Preorders} from './api';
+import {Discounts} from './api';
 export * from './api/Microtransactions';
 export * from './api/Preorders';
+export * from './api/Discounts';
 export * from './util/MicrotransactionBridge';
 export * from './util/MicrotransactionOverlay';
 
@@ -157,6 +159,7 @@ class Glitch {
         GameDesign: GameDesign,
         Microtransactions: Microtransactions,
         Preorders: Preorders,
+        Discounts: Discounts,
     }
 
     public static util = {
