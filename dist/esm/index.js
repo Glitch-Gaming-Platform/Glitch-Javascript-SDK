@@ -12497,6 +12497,97 @@ TitlesRoute.routes = {
     steamFinancialsLiveWishlist: { url: '/titles/{title_id}/steam/financials/live/wishlist', method: HTTP_METHODS.GET },
 };
 
+/**
+ * Direct (browser/CLI) uploads that skip the Glitch API: the API signs a URL and the client
+ * PUTs the bytes straight to object storage. The storage behind the URL is either AWS S3 or
+ * Azure Blob, chosen by the API per upload.
+ *
+ * The API only hands out Azure URLs to clients that declare they can handle them, by sending
+ * these capabilities (body `capabilities` or header `X-Glitch-Upload-Capabilities`):
+ *   - `upload_headers`: the client PUTs with exactly the `upload_headers` from the response
+ *     (Azure needs `x-ms-blob-type: BlockBlob`; S3 public uploads need `x-amz-acl`).
+ *   - `azure_block`: the client supports Azure block (multipart) uploads, see below.
+ */
+const DIRECT_UPLOAD_CAPABILITIES = ['upload_headers', 'azure_block'];
+const DIRECT_UPLOAD_CAPABILITIES_HEADER = 'X-Glitch-Upload-Capabilities';
+/** S3 allows 10,000 parts per multipart upload; Azure allows 50,000 blocks per blob. */
+const S3_MAX_PARTS = 10000;
+const AZURE_MAX_PARTS = 50000;
+/** Adds the capabilities to a request body (keeps any the caller already set). */
+function withUploadCapabilities(data) {
+    const existing = data === null || data === void 0 ? void 0 : data.capabilities;
+    const merged = Array.from(new Set([...(Array.isArray(existing) ? existing : []), ...DIRECT_UPLOAD_CAPABILITIES]));
+    return Object.assign(Object.assign({}, (data || {})), { capabilities: merged });
+}
+/**
+ * Headers for the PUT to a presigned URL. Uses the API's `upload_headers` when present;
+ * otherwise (older API) only the given Content-Type, which is what S3 URLs were signed with.
+ */
+function directUploadHeaders(target, fallbackContentType) {
+    if (target && target.upload_headers && typeof target.upload_headers === 'object') {
+        return Object.assign({}, target.upload_headers);
+    }
+    return fallbackContentType ? { 'Content-Type': fallbackContentType } : {};
+}
+function isAzureMultipart(init) {
+    if (!init)
+        return false;
+    return init.provider === 'azure' || (typeof init.upload_id === 'string' && init.upload_id.startsWith('azblk_'));
+}
+/**
+ * Chunk size and part count for a multipart upload, kept inside the provider's limits.
+ * The preferred size shrinks to `max_part_size_bytes` (Azure) and grows when the file would
+ * otherwise need more parts than the provider allows.
+ */
+function planMultipartUpload(fileSize, preferredChunkSize, init) {
+    const azure = isAzureMultipart(init);
+    const maxParts = Math.max(1, Number(init === null || init === void 0 ? void 0 : init.max_parts) || (azure ? AZURE_MAX_PARTS : S3_MAX_PARTS));
+    const maxPartSize = Number(init === null || init === void 0 ? void 0 : init.max_part_size_bytes) || 0;
+    let chunkSize = Math.max(1, Math.floor(preferredChunkSize));
+    if (maxPartSize > 0 && chunkSize > maxPartSize) {
+        chunkSize = maxPartSize;
+    }
+    if (Math.ceil(fileSize / chunkSize) > maxParts) {
+        chunkSize = Math.ceil(fileSize / maxParts);
+        if (maxPartSize > 0 && chunkSize > maxPartSize) {
+            throw new Error(`File is too large for a direct upload (${fileSize} bytes; limit ${maxParts} parts of ${maxPartSize} bytes).`);
+        }
+    }
+    return { chunkSize, totalParts: Math.max(1, Math.ceil(fileSize / chunkSize)), maxParts };
+}
+/**
+ * Part list for `multipart/complete`. Azure takes part numbers only; S3 needs the ETag of
+ * every part.
+ */
+function multipartCompleteParts(parts, init) {
+    const azure = isAzureMultipart(init);
+    return [...parts]
+        .sort((a, b) => a.PartNumber - b.PartNumber)
+        .map((p) => { var _a; return (azure ? { PartNumber: p.PartNumber } : { PartNumber: p.PartNumber, ETag: String((_a = p.ETag) !== null && _a !== void 0 ? _a : '') }); });
+}
+/**
+ * PUT a file to a presigned URL with the headers the API asked for. No Glitch auth header is
+ * sent (storage rejects it).
+ */
+function putToDirectUploadUrl(target, body, fallbackContentType, onUploadProgress) {
+    return axios.put(target.upload_url, body, {
+        headers: directUploadHeaders(target, fallbackContentType),
+        onUploadProgress,
+    });
+}
+const DirectUpload = {
+    DIRECT_UPLOAD_CAPABILITIES,
+    DIRECT_UPLOAD_CAPABILITIES_HEADER,
+    S3_MAX_PARTS,
+    AZURE_MAX_PARTS,
+    withUploadCapabilities,
+    directUploadHeaders,
+    isAzureMultipart,
+    planMultipartUpload,
+    multipartCompleteParts,
+    putToDirectUploadUrl,
+};
+
 class Titles {
     /**
      * List all the Titles.
@@ -13138,10 +13229,11 @@ class Titles {
         return Requests.processRoute(TitlesRoute.routes.deleteBehavioralFunnel, {}, { title_id, funnel_id });
     }
     /**
-    * Generates a presigned S3 URL for uploading a game build ZIP.
+    * Generates a presigned URL (S3 or Azure Blob) for uploading a game build ZIP.
+    * PUT the ZIP to `upload_url` with exactly the returned `upload_headers`.
     */
     static getDeploymentUploadUrl(title_id) {
-        return Requests.processRoute(TitlesRoute.routes.getDeploymentUploadUrl, {}, { title_id });
+        return Requests.processRoute(TitlesRoute.routes.getDeploymentUploadUrl, withUploadCapabilities({}), { title_id });
     }
     /**
      * Confirms the upload and starts the automated deployment/extraction process.
@@ -13310,19 +13402,25 @@ class Titles {
         return Requests.processRoute(TitlesRoute.routes.matchmakerSessionRelease, data, { title_id });
     }
     /**
-    * Initiates a resumable S3 multipart upload for large files.
+    * Initiates a resumable multipart upload for large files.
+    *
+    * Declares the `azure_block` capability. When the response has `provider: 'azure'` (upload id
+    * starting `azblk_`): PUT each chunk to its part URL as-is (no ETag), keep chunks within
+    * `max_part_size_bytes` and the count within `max_parts`, and complete with
+    * `parts: [{ PartNumber }]`. See `Glitch.util.DirectUpload.planMultipartUpload`.
     */
-    static initiateMultipartUpload(title_id, data) {
-        return Requests.processRoute(TitlesRoute.routes.initiateMultipartUpload, data, { title_id });
+    static initiateMultipartUpload(title_id, data = {}) {
+        return Requests.processRoute(TitlesRoute.routes.initiateMultipartUpload, withUploadCapabilities(data), { title_id });
     }
     /**
-     * Get presigned URLs for specific chunk parts.
+     * Get presigned URLs for specific chunk parts (S3 UploadPart or Azure Put Block).
      */
     static getMultipartUrls(title_id, data) {
         return Requests.processRoute(TitlesRoute.routes.getMultipartUrls, data, { title_id });
     }
     /**
-     * Stitch together all uploaded chunks to complete the file in S3.
+     * Stitch together all uploaded chunks to complete the file.
+     * S3: `parts: [{ PartNumber, ETag }]`. Azure (`azblk_` ids): `parts: [{ PartNumber }]`.
      */
     static completeMultipartUpload(title_id, data) {
         return Requests.processRoute(TitlesRoute.routes.completeMultipartUpload, data, { title_id });
@@ -16616,19 +16714,21 @@ class Media {
         return Requests.uploadFile('/media/tiktok/music', 'audio', file, { scheduler_id });
     }
     /**
-     * Generate an S3 Presigned URL for direct upload.
+     * Generate a presigned URL for a direct upload (S3 or Azure Blob, chosen by the API).
+     *
+     * The request declares the `upload_headers` / `azure_block` capabilities, so PUT the file to
+     * `upload_url` with exactly the returned `upload_headers` (see `Glitch.util.DirectUpload`),
+     * then call `confirmS3Upload`.
      *
      * @param filename The original name of the file.
      * @param extension The file extension (e.g., 'mp4').
      * @param is_public Set to true if the file should be publicly accessible via URL.
+     * @param mime_type The Content-Type the file will be uploaded with (the URL is signed for it).
      */
-    static getPresignedUrl(filename, extension, is_public = false // Added parameter
-    ) {
-        return Requests.processRoute(MediaRoute.routes.getPresignedUrl, {
-            filename,
+    static getPresignedUrl(filename, extension, is_public = false, mime_type) {
+        return Requests.processRoute(MediaRoute.routes.getPresignedUrl, withUploadCapabilities(Object.assign({ filename,
             extension,
-            is_public // Pass to backend
-        });
+            is_public }, (mime_type ? { mime_type } : {}))));
     }
     /**
      * Confirm a successful S3 upload and create the database record.
@@ -30964,6 +31064,7 @@ Glitch.util = {
     Storage: Storage,
     Data: Data,
     LabelManager: LabelManager,
+    DirectUpload: DirectUpload,
 };
 Glitch.constants = {
     AcceptanceStatus: AcceptanceStatus,
@@ -30983,5 +31084,5 @@ Glitch.constants = {
     VenueType: VenueType
 };
 
-export { createMicrotransactionBridge, createMicrotransactionNonce, createMicrotransactionRestoreBridge, Glitch as default, openMicrotransactionOverlay, openMicrotransactionRestoreOverlay };
+export { AZURE_MAX_PARTS, DIRECT_UPLOAD_CAPABILITIES, DIRECT_UPLOAD_CAPABILITIES_HEADER, S3_MAX_PARTS, createMicrotransactionBridge, createMicrotransactionNonce, createMicrotransactionRestoreBridge, Glitch as default, directUploadHeaders, isAzureMultipart, multipartCompleteParts, openMicrotransactionOverlay, openMicrotransactionRestoreOverlay, planMultipartUpload, putToDirectUploadUrl, withUploadCapabilities };
 //# sourceMappingURL=index.js.map

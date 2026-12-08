@@ -65,6 +65,7 @@ export * from './api/Preorders';
 export * from './api/Discounts';
 export * from './util/MicrotransactionBridge';
 export * from './util/MicrotransactionOverlay';
+export * from './util/DirectUpload';
 import Requests from "./util/Requests";
 import Parser from "./util/Parser";
 import Session from "./util/Session";
@@ -152,6 +153,18 @@ declare class Glitch {
         Storage: typeof Storage;
         Data: typeof Data;
         LabelManager: typeof LabelManager;
+        DirectUpload: {
+            DIRECT_UPLOAD_CAPABILITIES: string[];
+            DIRECT_UPLOAD_CAPABILITIES_HEADER: string;
+            S3_MAX_PARTS: number;
+            AZURE_MAX_PARTS: number;
+            withUploadCapabilities: typeof import("./util/DirectUpload").withUploadCapabilities;
+            directUploadHeaders: typeof import("./util/DirectUpload").directUploadHeaders;
+            isAzureMultipart: typeof import("./util/DirectUpload").isAzureMultipart;
+            planMultipartUpload: typeof import("./util/DirectUpload").planMultipartUpload;
+            multipartCompleteParts: typeof import("./util/DirectUpload").multipartCompleteParts;
+            putToDirectUploadUrl: typeof import("./util/DirectUpload").putToDirectUploadUrl;
+        };
     };
     static constants: {
         AcceptanceStatus: Readonly<{

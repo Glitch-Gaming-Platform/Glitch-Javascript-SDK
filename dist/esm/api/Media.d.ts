@@ -1,5 +1,6 @@
 import Response from "../util/Response";
 import { AxiosProgressEvent, AxiosPromise } from "axios";
+import { DirectUploadProvider } from "../util/DirectUpload";
 export interface SteamCapsuleCropRequest {
     media_id: string;
     capsule_type: 'header' | 'small' | 'main' | 'vertical' | 'library' | 'library_header' | 'library_hero' | 'page_background' | 'screenshot' | 'app_icon' | 'shortcut_icon';
@@ -89,6 +90,12 @@ export interface ScreenshotValidationResponse {
 export interface PresignedUrlResponse {
     upload_url: string;
     file_path: string;
+    /** 's3' or 'azure'. Missing on older API versions (always S3 then). */
+    provider?: DirectUploadProvider;
+    upload_method?: 'PUT' | string;
+    /** PUT the file with exactly these headers (e.g. x-ms-blob-type for Azure, x-amz-acl for public S3). */
+    upload_headers?: Record<string, string>;
+    expires_in_seconds?: number;
 }
 export interface S3ConfirmRequest {
     file_path: string;
@@ -264,13 +271,18 @@ declare class Media {
      */
     static uploadTikTokMusic<T>(file: File, scheduler_id: string): AxiosPromise<Response<T>>;
     /**
-     * Generate an S3 Presigned URL for direct upload.
+     * Generate a presigned URL for a direct upload (S3 or Azure Blob, chosen by the API).
+     *
+     * The request declares the `upload_headers` / `azure_block` capabilities, so PUT the file to
+     * `upload_url` with exactly the returned `upload_headers` (see `Glitch.util.DirectUpload`),
+     * then call `confirmS3Upload`.
      *
      * @param filename The original name of the file.
      * @param extension The file extension (e.g., 'mp4').
      * @param is_public Set to true if the file should be publicly accessible via URL.
+     * @param mime_type The Content-Type the file will be uploaded with (the URL is signed for it).
      */
-    static getPresignedUrl<T = PresignedUrlResponse>(filename: string, extension: string, is_public?: boolean): AxiosPromise<Response<T>>;
+    static getPresignedUrl<T = PresignedUrlResponse>(filename: string, extension: string, is_public?: boolean, mime_type?: string): AxiosPromise<Response<T>>;
     /**
      * Confirm a successful S3 upload and create the database record.
      * Call this after the direct S3 upload is complete.

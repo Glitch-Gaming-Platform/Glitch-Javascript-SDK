@@ -616,7 +616,8 @@ declare class Titles {
      */
     static deleteBehavioralFunnel<T>(title_id: string, funnel_id: string): AxiosPromise<Response<T>>;
     /**
-    * Generates a presigned S3 URL for uploading a game build ZIP.
+    * Generates a presigned URL (S3 or Azure Blob) for uploading a game build ZIP.
+    * PUT the ZIP to `upload_url` with exactly the returned `upload_headers`.
     */
     static getDeploymentUploadUrl<T>(title_id: string): AxiosPromise<Response<T>>;
     /**
@@ -749,15 +750,21 @@ declare class Titles {
         sessionId: string;
     }): AxiosPromise<Response<T>>;
     /**
-    * Initiates a resumable S3 multipart upload for large files.
+    * Initiates a resumable multipart upload for large files.
+    *
+    * Declares the `azure_block` capability. When the response has `provider: 'azure'` (upload id
+    * starting `azblk_`): PUT each chunk to its part URL as-is (no ETag), keep chunks within
+    * `max_part_size_bytes` and the count within `max_parts`, and complete with
+    * `parts: [{ PartNumber }]`. See `Glitch.util.DirectUpload.planMultipartUpload`.
     */
-    static initiateMultipartUpload<T>(title_id: string, data: object): AxiosPromise<Response<T>>;
+    static initiateMultipartUpload<T>(title_id: string, data?: object): AxiosPromise<Response<T>>;
     /**
-     * Get presigned URLs for specific chunk parts.
+     * Get presigned URLs for specific chunk parts (S3 UploadPart or Azure Put Block).
      */
     static getMultipartUrls<T>(title_id: string, data: object): AxiosPromise<Response<T>>;
     /**
-     * Stitch together all uploaded chunks to complete the file in S3.
+     * Stitch together all uploaded chunks to complete the file.
+     * S3: `parts: [{ PartNumber, ETag }]`. Azure (`azblk_` ids): `parts: [{ PartNumber }]`.
      */
     static completeMultipartUpload<T>(title_id: string, data: object): AxiosPromise<Response<T>>;
     static listProgressionStats<T>(title_id: string): AxiosPromise<Response<T>>;

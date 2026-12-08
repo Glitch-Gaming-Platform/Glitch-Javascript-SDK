@@ -69,6 +69,7 @@ export * from './api/Preorders';
 export * from './api/Discounts';
 export * from './util/MicrotransactionBridge';
 export * from './util/MicrotransactionOverlay';
+export * from './util/DirectUpload';
 
 import Requests from "./util/Requests";
 import Parser from "./util/Parser";
@@ -76,6 +77,7 @@ import Session from "./util/Session";
 import Storage from "./util/Storage";
 import Data from './util/Data';
 import LabelManager from "./util/LabelManager";
+import DirectUpload from "./util/DirectUpload";
 
 import { AcceptanceStatus } from "./constants/AcceptanceStatus";
 import AddressLocationType  from "./constants/AddressLocationType";
@@ -169,6 +171,7 @@ class Glitch {
         Storage : Storage,
         Data : Data,
         LabelManager : LabelManager,
+        DirectUpload : DirectUpload,
     }
 
     public static constants = {

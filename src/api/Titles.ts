@@ -2,6 +2,7 @@ import TitlesRoute from "../routes/TitlesRoute";
 import Requests from "../util/Requests";
 import Response from "../util/Response";
 import { AxiosPromise } from "axios";
+import { withUploadCapabilities } from "../util/DirectUpload";
 
 export type AegisLicenseType = 'premium' | 'rental' | 'subscription' | 'sponsored' | 'admin' | 'trial' | 'free' | 'demo' | 'playtest' | 'none';
 export interface AegisLicenseDetail {
@@ -1098,10 +1099,11 @@ class Titles {
     }
 
     /**
-    * Generates a presigned S3 URL for uploading a game build ZIP.
+    * Generates a presigned URL (S3 or Azure Blob) for uploading a game build ZIP.
+    * PUT the ZIP to `upload_url` with exactly the returned `upload_headers`.
     */
     public static getDeploymentUploadUrl<T>(title_id: string): AxiosPromise<Response<T>> {
-        return Requests.processRoute(TitlesRoute.routes.getDeploymentUploadUrl, {}, { title_id });
+        return Requests.processRoute(TitlesRoute.routes.getDeploymentUploadUrl, withUploadCapabilities({}), { title_id });
     }
 
     /**
@@ -1308,21 +1310,27 @@ class Titles {
     }
 
     /**
-    * Initiates a resumable S3 multipart upload for large files.
+    * Initiates a resumable multipart upload for large files.
+    *
+    * Declares the `azure_block` capability. When the response has `provider: 'azure'` (upload id
+    * starting `azblk_`): PUT each chunk to its part URL as-is (no ETag), keep chunks within
+    * `max_part_size_bytes` and the count within `max_parts`, and complete with
+    * `parts: [{ PartNumber }]`. See `Glitch.util.DirectUpload.planMultipartUpload`.
     */
-    public static initiateMultipartUpload<T>(title_id: string, data: object): AxiosPromise<Response<T>> {
-        return Requests.processRoute(TitlesRoute.routes.initiateMultipartUpload, data, { title_id });
+    public static initiateMultipartUpload<T>(title_id: string, data: object = {}): AxiosPromise<Response<T>> {
+        return Requests.processRoute(TitlesRoute.routes.initiateMultipartUpload, withUploadCapabilities(data), { title_id });
     }
 
     /**
-     * Get presigned URLs for specific chunk parts.
+     * Get presigned URLs for specific chunk parts (S3 UploadPart or Azure Put Block).
      */
     public static getMultipartUrls<T>(title_id: string, data: object): AxiosPromise<Response<T>> {
         return Requests.processRoute(TitlesRoute.routes.getMultipartUrls, data, { title_id });
     }
 
     /**
-     * Stitch together all uploaded chunks to complete the file in S3.
+     * Stitch together all uploaded chunks to complete the file.
+     * S3: `parts: [{ PartNumber, ETag }]`. Azure (`azblk_` ids): `parts: [{ PartNumber }]`.
      */
     public static completeMultipartUpload<T>(title_id: string, data: object): AxiosPromise<Response<T>> {
         return Requests.processRoute(TitlesRoute.routes.completeMultipartUpload, data, { title_id });

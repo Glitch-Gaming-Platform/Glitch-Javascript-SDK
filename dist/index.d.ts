@@ -1,4 +1,84 @@
-import { AxiosPromise, AxiosProgressEvent, AxiosRequestConfig } from 'axios';
+import { AxiosProgressEvent, AxiosPromise, AxiosRequestConfig } from 'axios';
+
+/**
+ * Direct (browser/CLI) uploads that skip the Glitch API: the API signs a URL and the client
+ * PUTs the bytes straight to object storage. The storage behind the URL is either AWS S3 or
+ * Azure Blob, chosen by the API per upload.
+ *
+ * The API only hands out Azure URLs to clients that declare they can handle them, by sending
+ * these capabilities (body `capabilities` or header `X-Glitch-Upload-Capabilities`):
+ *   - `upload_headers`: the client PUTs with exactly the `upload_headers` from the response
+ *     (Azure needs `x-ms-blob-type: BlockBlob`; S3 public uploads need `x-amz-acl`).
+ *   - `azure_block`: the client supports Azure block (multipart) uploads, see below.
+ */
+declare const DIRECT_UPLOAD_CAPABILITIES: string[];
+declare const DIRECT_UPLOAD_CAPABILITIES_HEADER = "X-Glitch-Upload-Capabilities";
+/** S3 allows 10,000 parts per multipart upload; Azure allows 50,000 blocks per blob. */
+declare const S3_MAX_PARTS = 10000;
+declare const AZURE_MAX_PARTS = 50000;
+type DirectUploadProvider = 's3' | 'azure' | 'local';
+/** Response of a single-PUT presign (media, deployment, distribution artifact). */
+interface DirectUploadTarget {
+    upload_url: string;
+    file_path?: string;
+    /** Missing on API versions before the Azure migration (always S3 then). */
+    provider?: DirectUploadProvider;
+    upload_method?: 'PUT' | string;
+    /** Send exactly these headers with the PUT. Missing on older API versions. */
+    upload_headers?: Record<string, string>;
+    expires_in_seconds?: number;
+}
+/** Response of `titles/{id}/deployments/multipart/initiate`. */
+interface MultipartUploadInit {
+    provider?: DirectUploadProvider;
+    upload_id?: string;
+    file_path: string;
+    /** Azure only: the largest chunk the storage accepts. */
+    max_part_size_bytes?: number;
+    /** Azure only: 50,000. */
+    max_parts?: number;
+    /** Azure: false (complete with part numbers only). S3: ETags are required. */
+    requires_etag?: boolean;
+    /** Local/testing disks: upload the whole file with one PUT to this URL. */
+    is_local?: boolean;
+    upload_url?: string;
+}
+/** Adds the capabilities to a request body (keeps any the caller already set). */
+declare function withUploadCapabilities<T extends object>(data?: T): T & {
+    capabilities: string[];
+};
+/**
+ * Headers for the PUT to a presigned URL. Uses the API's `upload_headers` when present;
+ * otherwise (older API) only the given Content-Type, which is what S3 URLs were signed with.
+ */
+declare function directUploadHeaders(target: Partial<DirectUploadTarget> | null | undefined, fallbackContentType?: string): Record<string, string>;
+declare function isAzureMultipart(init: Partial<MultipartUploadInit> | null | undefined): boolean;
+/**
+ * Chunk size and part count for a multipart upload, kept inside the provider's limits.
+ * The preferred size shrinks to `max_part_size_bytes` (Azure) and grows when the file would
+ * otherwise need more parts than the provider allows.
+ */
+declare function planMultipartUpload(fileSize: number, preferredChunkSize: number, init?: Partial<MultipartUploadInit> | null): {
+    chunkSize: number;
+    totalParts: number;
+    maxParts: number;
+};
+/**
+ * Part list for `multipart/complete`. Azure takes part numbers only; S3 needs the ETag of
+ * every part.
+ */
+declare function multipartCompleteParts(parts: Array<{
+    PartNumber: number;
+    ETag?: string | null;
+}>, init?: Partial<MultipartUploadInit> | null): Array<{
+    PartNumber: number;
+    ETag?: string;
+}>;
+/**
+ * PUT a file to a presigned URL with the headers the API asked for. No Glitch auth header is
+ * sent (storage rejects it).
+ */
+declare function putToDirectUploadUrl(target: DirectUploadTarget, body: Blob | ArrayBuffer | Uint8Array | any, fallbackContentType?: string, onUploadProgress?: (progressEvent: AxiosProgressEvent) => void): AxiosPromise<void>;
 
 /**
  * Config
@@ -4719,7 +4799,8 @@ declare class Titles {
      */
     static deleteBehavioralFunnel<T>(title_id: string, funnel_id: string): AxiosPromise<Response<T>>;
     /**
-    * Generates a presigned S3 URL for uploading a game build ZIP.
+    * Generates a presigned URL (S3 or Azure Blob) for uploading a game build ZIP.
+    * PUT the ZIP to `upload_url` with exactly the returned `upload_headers`.
     */
     static getDeploymentUploadUrl<T>(title_id: string): AxiosPromise<Response<T>>;
     /**
@@ -4852,15 +4933,21 @@ declare class Titles {
         sessionId: string;
     }): AxiosPromise<Response<T>>;
     /**
-    * Initiates a resumable S3 multipart upload for large files.
+    * Initiates a resumable multipart upload for large files.
+    *
+    * Declares the `azure_block` capability. When the response has `provider: 'azure'` (upload id
+    * starting `azblk_`): PUT each chunk to its part URL as-is (no ETag), keep chunks within
+    * `max_part_size_bytes` and the count within `max_parts`, and complete with
+    * `parts: [{ PartNumber }]`. See `Glitch.util.DirectUpload.planMultipartUpload`.
     */
-    static initiateMultipartUpload<T>(title_id: string, data: object): AxiosPromise<Response<T>>;
+    static initiateMultipartUpload<T>(title_id: string, data?: object): AxiosPromise<Response<T>>;
     /**
-     * Get presigned URLs for specific chunk parts.
+     * Get presigned URLs for specific chunk parts (S3 UploadPart or Azure Put Block).
      */
     static getMultipartUrls<T>(title_id: string, data: object): AxiosPromise<Response<T>>;
     /**
-     * Stitch together all uploaded chunks to complete the file in S3.
+     * Stitch together all uploaded chunks to complete the file.
+     * S3: `parts: [{ PartNumber, ETag }]`. Azure (`azblk_` ids): `parts: [{ PartNumber }]`.
      */
     static completeMultipartUpload<T>(title_id: string, data: object): AxiosPromise<Response<T>>;
     static listProgressionStats<T>(title_id: string): AxiosPromise<Response<T>>;
@@ -7086,6 +7173,12 @@ interface ScreenshotValidationResponse {
 interface PresignedUrlResponse {
     upload_url: string;
     file_path: string;
+    /** 's3' or 'azure'. Missing on older API versions (always S3 then). */
+    provider?: DirectUploadProvider;
+    upload_method?: 'PUT' | string;
+    /** PUT the file with exactly these headers (e.g. x-ms-blob-type for Azure, x-amz-acl for public S3). */
+    upload_headers?: Record<string, string>;
+    expires_in_seconds?: number;
 }
 interface S3ConfirmRequest {
     file_path: string;
@@ -7261,13 +7354,18 @@ declare class Media {
      */
     static uploadTikTokMusic<T>(file: File, scheduler_id: string): AxiosPromise<Response<T>>;
     /**
-     * Generate an S3 Presigned URL for direct upload.
+     * Generate a presigned URL for a direct upload (S3 or Azure Blob, chosen by the API).
+     *
+     * The request declares the `upload_headers` / `azure_block` capabilities, so PUT the file to
+     * `upload_url` with exactly the returned `upload_headers` (see `Glitch.util.DirectUpload`),
+     * then call `confirmS3Upload`.
      *
      * @param filename The original name of the file.
      * @param extension The file extension (e.g., 'mp4').
      * @param is_public Set to true if the file should be publicly accessible via URL.
+     * @param mime_type The Content-Type the file will be uploaded with (the URL is signed for it).
      */
-    static getPresignedUrl<T = PresignedUrlResponse>(filename: string, extension: string, is_public?: boolean): AxiosPromise<Response<T>>;
+    static getPresignedUrl<T = PresignedUrlResponse>(filename: string, extension: string, is_public?: boolean, mime_type?: string): AxiosPromise<Response<T>>;
     /**
      * Confirm a successful S3 upload and create the database record.
      * Call this after the direct S3 upload is complete.
@@ -14094,6 +14192,18 @@ declare class Glitch {
         Storage: typeof Storage;
         Data: typeof Data;
         LabelManager: typeof LabelManager;
+        DirectUpload: {
+            DIRECT_UPLOAD_CAPABILITIES: string[];
+            DIRECT_UPLOAD_CAPABILITIES_HEADER: string;
+            S3_MAX_PARTS: number;
+            AZURE_MAX_PARTS: number;
+            withUploadCapabilities: typeof withUploadCapabilities;
+            directUploadHeaders: typeof directUploadHeaders;
+            isAzureMultipart: typeof isAzureMultipart;
+            planMultipartUpload: typeof planMultipartUpload;
+            multipartCompleteParts: typeof multipartCompleteParts;
+            putToDirectUploadUrl: typeof putToDirectUploadUrl;
+        };
     };
     static constants: {
         AcceptanceStatus: Readonly<{
@@ -14175,4 +14285,4 @@ declare class Glitch {
     };
 }
 
-export { type AegisInstallValidation, type AegisLicenseDetail, type AegisLicenseType, type DiscountEligibility, type DiscountEmailAudience, type DiscountEmailStatus, type DiscountInput, type DiscountOverview, type DiscountRequestOptions, type DiscountState, type FestivalApplicationInput, type FestivalApplicationState, type FestivalConversation, type FestivalMediaUpload, type FestivalNetworkingFilters, type FestivalNetworkingProfile, type FestivalNetworkingResponse, type FestivalNetworkingSettings, type FestivalPost, type FestivalPostInput, type FestivalPostKind, type FestivalPostState, type FestivalPreferences, type FestivalReportInput, type FestivalRequestOptions, type FestivalWorkType, type GameAccessPolicy, type GameDiscount, type GameMonetizationSettings, type GamePurchaseType, type HostedPreorderCatalog, type HostedPreorderPaymentState, type HostedPreorderRestoreInput, type HostedPreorderSession, type HostedPreorderSessionInput, type MicrotransactionAbility, type MicrotransactionBranding, type MicrotransactionBridge, type MicrotransactionBridgeOptions, type MicrotransactionCapabilities, type MicrotransactionCatalog, type MicrotransactionCatalogFilter, type MicrotransactionCheckoutInput, type MicrotransactionCheckoutResult, type MicrotransactionCheckoutSession, type MicrotransactionCheckoutSessionInput, type MicrotransactionConsumeInput, type MicrotransactionCreatedCheckoutSession, type MicrotransactionCurrency, type MicrotransactionDelivery, type MicrotransactionDeliveryListFilters, type MicrotransactionDeliveryResult, type MicrotransactionDeliverySettings, type MicrotransactionDeliverySettingsInput, type MicrotransactionDeliveryStatus, type MicrotransactionEarnings, type MicrotransactionEntitlement, type MicrotransactionEnvironment, type MicrotransactionEnvironmentFilter, type MicrotransactionError, type MicrotransactionErrorCode, type MicrotransactionFramePolicy, type MicrotransactionFulfillmentStatus, type MicrotransactionGrant, type MicrotransactionGrantUsage, type MicrotransactionGrantUsageStatus, type MicrotransactionHandoff, type MicrotransactionHandoffClaim, type MicrotransactionHandoffClaimInput, type MicrotransactionLegacyConfirmation, type MicrotransactionManagementListFilters, type MicrotransactionMedia, type MicrotransactionMyPurchases, type MicrotransactionMyPurchasesFilters, type MicrotransactionOperation, type MicrotransactionOperationCapability, type MicrotransactionOrder, type MicrotransactionOrderDetail, type MicrotransactionOrderListFilters, type MicrotransactionOverlay, type MicrotransactionOverlayOptions, type MicrotransactionPaymentStatus, type MicrotransactionPayout, type MicrotransactionPayoutListFilters, type MicrotransactionPayoutStatus, type MicrotransactionPlayerPurchase, type MicrotransactionPrice, type MicrotransactionProduct, type MicrotransactionProductInput, type MicrotransactionProductListFilters, type MicrotransactionProductStatus, type MicrotransactionProductType, type MicrotransactionProvider, type MicrotransactionProviderConfiguration, type MicrotransactionProviderInput, type MicrotransactionProviderName, type MicrotransactionProviderOnboarding, type MicrotransactionProviderOnboardingInput, type MicrotransactionProviderSku, type MicrotransactionPurchaseInput, type MicrotransactionPurchaseMessage, type MicrotransactionPurchasePagination, type MicrotransactionQuote, type MicrotransactionReadiness, type MicrotransactionReadyMessage, type MicrotransactionRefund, type MicrotransactionRefundInput, type MicrotransactionRefundListFilters, type MicrotransactionRefundRecord, type MicrotransactionRefundRequest, type MicrotransactionRefundStatus, type MicrotransactionRelatedListFilters, type MicrotransactionRequestOptions, type MicrotransactionResponse, type MicrotransactionRestoreBridgeOptions, type MicrotransactionSessionOptions, type MicrotransactionSettings, type MicrotransactionSettingsInput, type MicrotransactionTaxCollection, type MicrotransactionVerifiedSession, type PreorderAdminOrderAction, type PreorderAdminOrderFilters, type PreorderCatalog, type PreorderDerivedState, type PreorderFulfillmentStatus, type PreorderFulfillmentType, type PreorderInventory, type PreorderOffer, type PreorderOfferInput, type PreorderOfferStatus, type PreorderOrder, type PreorderPaymentStatus, type PreorderPrice, type PreorderPurchaseInput, type PreorderReadiness, type PreorderReadinessIssue, type PreorderRequestOptions, type PreorderSettings, type PublicGameDiscount, createMicrotransactionBridge, createMicrotransactionNonce, createMicrotransactionRestoreBridge, Glitch as default, openMicrotransactionOverlay, openMicrotransactionRestoreOverlay };
+export { AZURE_MAX_PARTS, type AegisInstallValidation, type AegisLicenseDetail, type AegisLicenseType, DIRECT_UPLOAD_CAPABILITIES, DIRECT_UPLOAD_CAPABILITIES_HEADER, type DirectUploadProvider, type DirectUploadTarget, type DiscountEligibility, type DiscountEmailAudience, type DiscountEmailStatus, type DiscountInput, type DiscountOverview, type DiscountRequestOptions, type DiscountState, type FestivalApplicationInput, type FestivalApplicationState, type FestivalConversation, type FestivalMediaUpload, type FestivalNetworkingFilters, type FestivalNetworkingProfile, type FestivalNetworkingResponse, type FestivalNetworkingSettings, type FestivalPost, type FestivalPostInput, type FestivalPostKind, type FestivalPostState, type FestivalPreferences, type FestivalReportInput, type FestivalRequestOptions, type FestivalWorkType, type GameAccessPolicy, type GameDiscount, type GameMonetizationSettings, type GamePurchaseType, type HostedPreorderCatalog, type HostedPreorderPaymentState, type HostedPreorderRestoreInput, type HostedPreorderSession, type HostedPreorderSessionInput, type MicrotransactionAbility, type MicrotransactionBranding, type MicrotransactionBridge, type MicrotransactionBridgeOptions, type MicrotransactionCapabilities, type MicrotransactionCatalog, type MicrotransactionCatalogFilter, type MicrotransactionCheckoutInput, type MicrotransactionCheckoutResult, type MicrotransactionCheckoutSession, type MicrotransactionCheckoutSessionInput, type MicrotransactionConsumeInput, type MicrotransactionCreatedCheckoutSession, type MicrotransactionCurrency, type MicrotransactionDelivery, type MicrotransactionDeliveryListFilters, type MicrotransactionDeliveryResult, type MicrotransactionDeliverySettings, type MicrotransactionDeliverySettingsInput, type MicrotransactionDeliveryStatus, type MicrotransactionEarnings, type MicrotransactionEntitlement, type MicrotransactionEnvironment, type MicrotransactionEnvironmentFilter, type MicrotransactionError, type MicrotransactionErrorCode, type MicrotransactionFramePolicy, type MicrotransactionFulfillmentStatus, type MicrotransactionGrant, type MicrotransactionGrantUsage, type MicrotransactionGrantUsageStatus, type MicrotransactionHandoff, type MicrotransactionHandoffClaim, type MicrotransactionHandoffClaimInput, type MicrotransactionLegacyConfirmation, type MicrotransactionManagementListFilters, type MicrotransactionMedia, type MicrotransactionMyPurchases, type MicrotransactionMyPurchasesFilters, type MicrotransactionOperation, type MicrotransactionOperationCapability, type MicrotransactionOrder, type MicrotransactionOrderDetail, type MicrotransactionOrderListFilters, type MicrotransactionOverlay, type MicrotransactionOverlayOptions, type MicrotransactionPaymentStatus, type MicrotransactionPayout, type MicrotransactionPayoutListFilters, type MicrotransactionPayoutStatus, type MicrotransactionPlayerPurchase, type MicrotransactionPrice, type MicrotransactionProduct, type MicrotransactionProductInput, type MicrotransactionProductListFilters, type MicrotransactionProductStatus, type MicrotransactionProductType, type MicrotransactionProvider, type MicrotransactionProviderConfiguration, type MicrotransactionProviderInput, type MicrotransactionProviderName, type MicrotransactionProviderOnboarding, type MicrotransactionProviderOnboardingInput, type MicrotransactionProviderSku, type MicrotransactionPurchaseInput, type MicrotransactionPurchaseMessage, type MicrotransactionPurchasePagination, type MicrotransactionQuote, type MicrotransactionReadiness, type MicrotransactionReadyMessage, type MicrotransactionRefund, type MicrotransactionRefundInput, type MicrotransactionRefundListFilters, type MicrotransactionRefundRecord, type MicrotransactionRefundRequest, type MicrotransactionRefundStatus, type MicrotransactionRelatedListFilters, type MicrotransactionRequestOptions, type MicrotransactionResponse, type MicrotransactionRestoreBridgeOptions, type MicrotransactionSessionOptions, type MicrotransactionSettings, type MicrotransactionSettingsInput, type MicrotransactionTaxCollection, type MicrotransactionVerifiedSession, type MultipartUploadInit, type PreorderAdminOrderAction, type PreorderAdminOrderFilters, type PreorderCatalog, type PreorderDerivedState, type PreorderFulfillmentStatus, type PreorderFulfillmentType, type PreorderInventory, type PreorderOffer, type PreorderOfferInput, type PreorderOfferStatus, type PreorderOrder, type PreorderPaymentStatus, type PreorderPrice, type PreorderPurchaseInput, type PreorderReadiness, type PreorderReadinessIssue, type PreorderRequestOptions, type PreorderSettings, type PublicGameDiscount, S3_MAX_PARTS, createMicrotransactionBridge, createMicrotransactionNonce, createMicrotransactionRestoreBridge, Glitch as default, directUploadHeaders, isAzureMultipart, multipartCompleteParts, openMicrotransactionOverlay, openMicrotransactionRestoreOverlay, planMultipartUpload, putToDirectUploadUrl, withUploadCapabilities };
