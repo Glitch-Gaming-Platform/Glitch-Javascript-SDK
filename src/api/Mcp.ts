@@ -48,6 +48,22 @@ class Mcp {
     return Requests.processRoute(McpRoute.routes.socialCapabilities, {}, { title_id }, params);
   }
 
+  /**
+   * Guided game setup, step 1: what Glitch already knows about the game and the
+   * interview questions (id, question, why_it_matters, options, ask_when, suggested_answer).
+   */
+  public static startGameSetup<T>(title_id: string, params?: Record<string, any>): AxiosPromise<Response<T>> {
+    return Mcp.socialOperation<T>(title_id, "setup.start", {}, false, params);
+  }
+
+  /**
+   * Guided game setup, step 2: an ordered plan built from answers keyed by question id
+   * (multi-choice answers are arrays). Read-only; it changes nothing.
+   */
+  public static getGameSetupPlan<T>(title_id: string, answers: Record<string, string | string[]>, params?: Record<string, any>): AxiosPromise<Response<T>> {
+    return Mcp.socialOperation<T>(title_id, "setup.plan", { answers }, false, params);
+  }
+
   public static socialOperation<T>(title_id: string, operation: string, args: Record<string, unknown>, confirm = false, params?: Record<string, any>): AxiosPromise<Response<T>> {
     return Requests.processRoute(McpRoute.routes.socialOperation, { arguments: args, confirm }, { title_id, operation }, params);
   }

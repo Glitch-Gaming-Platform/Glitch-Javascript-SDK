@@ -29,6 +29,16 @@ declare class Mcp {
     static billing<T>(title_id: string, params?: Record<string, any>): AxiosPromise<Response<T>>;
     /** Discover title-scoped social operations for ordinary and eligible Agent subscriptions. */
     static socialCapabilities<T>(title_id: string, params?: Record<string, any>): AxiosPromise<Response<T>>;
+    /**
+     * Guided game setup, step 1: what Glitch already knows about the game and the
+     * interview questions (id, question, why_it_matters, options, ask_when, suggested_answer).
+     */
+    static startGameSetup<T>(title_id: string, params?: Record<string, any>): AxiosPromise<Response<T>>;
+    /**
+     * Guided game setup, step 2: an ordered plan built from answers keyed by question id
+     * (multi-choice answers are arrays). Read-only; it changes nothing.
+     */
+    static getGameSetupPlan<T>(title_id: string, answers: Record<string, string | string[]>, params?: Record<string, any>): AxiosPromise<Response<T>>;
     static socialOperation<T>(title_id: string, operation: string, args: Record<string, unknown>, confirm?: boolean, params?: Record<string, any>): AxiosPromise<Response<T>>;
     /** Discover full advertising and conversion tracking operations. */
     static marketingCapabilities<T>(title_id: string, params?: Record<string, any>): AxiosPromise<Response<T>>;

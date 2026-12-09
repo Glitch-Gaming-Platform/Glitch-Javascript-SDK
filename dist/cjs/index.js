@@ -39227,6 +39227,20 @@ var Mcp = /** @class */ (function () {
     Mcp.socialCapabilities = function (title_id, params) {
         return Requests.processRoute(McpRoute.routes.socialCapabilities, {}, { title_id: title_id }, params);
     };
+    /**
+     * Guided game setup, step 1: what Glitch already knows about the game and the
+     * interview questions (id, question, why_it_matters, options, ask_when, suggested_answer).
+     */
+    Mcp.startGameSetup = function (title_id, params) {
+        return Mcp.socialOperation(title_id, "setup.start", {}, false, params);
+    };
+    /**
+     * Guided game setup, step 2: an ordered plan built from answers keyed by question id
+     * (multi-choice answers are arrays). Read-only; it changes nothing.
+     */
+    Mcp.getGameSetupPlan = function (title_id, answers, params) {
+        return Mcp.socialOperation(title_id, "setup.plan", { answers: answers }, false, params);
+    };
     Mcp.socialOperation = function (title_id, operation, args, confirm, params) {
         if (confirm === void 0) { confirm = false; }
         return Requests.processRoute(McpRoute.routes.socialOperation, { arguments: args, confirm: confirm }, { title_id: title_id, operation: operation }, params);

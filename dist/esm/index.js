@@ -21177,6 +21177,20 @@ class Mcp {
     static socialCapabilities(title_id, params) {
         return Requests.processRoute(McpRoute.routes.socialCapabilities, {}, { title_id }, params);
     }
+    /**
+     * Guided game setup, step 1: what Glitch already knows about the game and the
+     * interview questions (id, question, why_it_matters, options, ask_when, suggested_answer).
+     */
+    static startGameSetup(title_id, params) {
+        return Mcp.socialOperation(title_id, "setup.start", {}, false, params);
+    }
+    /**
+     * Guided game setup, step 2: an ordered plan built from answers keyed by question id
+     * (multi-choice answers are arrays). Read-only; it changes nothing.
+     */
+    static getGameSetupPlan(title_id, answers, params) {
+        return Mcp.socialOperation(title_id, "setup.plan", { answers }, false, params);
+    }
     static socialOperation(title_id, operation, args, confirm = false, params) {
         return Requests.processRoute(McpRoute.routes.socialOperation, { arguments: args, confirm }, { title_id, operation }, params);
     }
