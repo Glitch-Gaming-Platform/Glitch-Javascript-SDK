@@ -2,6 +2,43 @@ import MultiplayerRoute from "../routes/MultiplayerRoute";
 import Requests from "../util/Requests";
 import Response from "../util/Response";
 import { AxiosPromise } from "axios";
+import Route from "../routes/interface";
+import {
+    MULTIPLAYER_DISCONNECT_REASONS,
+    MultiplayerDisconnectReason,
+    MultiplayerIceServersData,
+    MultiplayerLobbyEventEnvelope,
+    MultiplayerLobbyEventStream,
+    MultiplayerLobbyEventsOptions,
+    MultiplayerLobbyHeartbeat,
+    MultiplayerLobbyHeartbeatOptions,
+    MultiplayerPeerConnection,
+    MultiplayerPeerConnectionOptions,
+    MultiplayerPeerVerification,
+    MultiplayerPlayerSession,
+    MultiplayerPlayerSessionOptions,
+    MultiplayerRuntimeContext,
+    PLAYER_TOKEN_HEADER,
+    connectLobbyEvents,
+    createPeerConnection,
+    startLobbyHeartbeat,
+    verifyPeerIdentity,
+} from "../util/MultiplayerRuntime";
+
+export {
+    MultiplayerApiError,
+    MultiplayerPlayerSession,
+} from "../util/MultiplayerRuntime";
+export type {
+    MultiplayerConnectivityReport,
+    MultiplayerDisconnectReason,
+    MultiplayerIceServersData,
+    MultiplayerLobbyEventEnvelope,
+    MultiplayerLobbyEventStream,
+    MultiplayerLobbyHeartbeat,
+    MultiplayerPeerConnection,
+    MultiplayerPeerVerification,
+} from "../util/MultiplayerRuntime";
 
 export type MultiplayerLobbyType = 'public' | 'invisible' | 'friends_only' | 'private';
 export type MultiplayerLobbyState = 'waiting' | 'ready' | 'in_game' | 'closed';
@@ -34,6 +71,9 @@ export interface MultiplayerLobbyMember {
     joined_at?: string | null;
     last_seen_at?: string | null;
     left_at?: string | null;
+    connection_state?: string | null;
+    last_heartbeat_at?: string | null;
+    reachability_score?: number | null;
 }
 
 export interface MultiplayerServer {
@@ -82,6 +122,11 @@ export interface MultiplayerLobby {
     metadata: MultiplayerMetadata;
     last_activity_at?: string | null;
     expires_at?: string | null;
+    /** Increments on every host change; send it on owner-only calls. */
+    host_epoch?: number;
+    event_sequence?: number;
+    host_migrated_at?: string | null;
+    ended_reason?: string | null;
     created_at?: string | null;
     updated_at?: string | null;
     members?: MultiplayerLobbyMember[];
@@ -249,6 +294,8 @@ export interface MultiplayerLeaveLobbyRequest {
 
 export interface MultiplayerUpdateLobbyRequest {
     player_id?: string;
+    /** Your host_epoch; stale values get 409 stale_host_epoch. */
+    host_epoch?: number;
     lobby_type?: MultiplayerLobbyType;
     state?: MultiplayerLobbyState;
     joinable?: boolean;
@@ -263,6 +310,7 @@ export interface MultiplayerUpdateLobbyRequest {
 
 export interface MultiplayerSetLobbyServerRequest {
     player_id?: string;
+    host_epoch?: number;
     server_id: string;
     state?: MultiplayerLobbyState;
     joinable?: boolean;
@@ -453,6 +501,9 @@ export interface MultiplayerVoiceRoomTokenResponse {
     voice_room: MultiplayerVoiceRoom;
     participant: MultiplayerVoiceParticipant;
     voice_token: string;
+    /** This participant's own STUN/TURN servers (SDK 5.3.0+). */
+    ice_servers?: RTCIceServer[];
+    ice?: MultiplayerIceServersData;
 }
 
 export interface MultiplayerVoiceHeartbeatRequest {
@@ -750,6 +801,13 @@ export interface MultiplayerRealtimeNegotiateResponse {
     groups: string[];
     access_token: string | null;
     expires_at: string | null;
+    subprotocol?: string;
+    player_id?: string;
+    identity?: 'verified' | 'unverified';
+    send_groups?: string[];
+    group_map?: Record<string, string>;
+    max_message_bytes?: number;
+    fallback?: { mode: 'polling'; suggested_interval_ms: number; [key: string]: any };
 }
 
 /**
@@ -766,6 +824,160 @@ export interface MultiplayerRealtimeNegotiateResponse {
  * callers work with public identifiers, metadata objects, and lifecycle events,
  * while the backend owns how those records are stored.
  */
+// ----- Verified identity, realtime, ICE/TURN, host migration (SDK 5.3.0) -----
+
+export type MultiplayerIdentityMode = 'legacy' | 'verified_preferred' | 'verified_required';
+
+export interface MultiplayerPublicJwk {
+    kty: 'OKP' | 'EC';
+    crv: 'Ed25519' | 'P-256';
+    x: string;
+    y?: string;
+}
+
+export interface MultiplayerPlayerTokenResponse {
+    player_id: string;
+    kind: 'guest' | 'account';
+    player_token: string;
+    token_type: 'PST';
+    expires_at: string;
+    expires_in: number;
+    refresh_before: string;
+    header: string;
+    jwks_url: string;
+    guest_secret?: string;
+    linked_player_id?: string | null;
+}
+
+export interface MultiplayerGuestIdentityRequest {
+    install_id: string;
+    public_jwk: MultiplayerPublicJwk;
+    guest_secret?: string;
+    display_name?: string;
+}
+
+export interface MultiplayerAccountIdentityRequest {
+    public_jwk: MultiplayerPublicJwk;
+    link_guest?: { install_id: string; guest_secret: string };
+}
+
+export interface MultiplayerIdentityHandoffRequest {
+    return_origin: string;
+    nonce: string;
+}
+
+export interface MultiplayerIdentityClaimRequest {
+    claim_code: string;
+    nonce: string;
+    return_origin: string;
+    public_jwk: MultiplayerPublicJwk;
+}
+
+export interface MultiplayerRefreshPlayerTokenRequest {
+    proof: string;
+    public_jwk?: MultiplayerPublicJwk;
+}
+
+export interface MultiplayerVerifyPlayerTokenRequest {
+    player_token: string;
+    nonce: string;
+    proof?: string;
+}
+
+export interface MultiplayerLobbyHeartbeatRequest {
+    as_host?: boolean;
+    host_epoch?: number;
+    player_id?: string;
+}
+
+export interface MultiplayerLobbyHeartbeatStatus {
+    lobby_id: string;
+    state: MultiplayerLobbyState;
+    ended_reason?: string | null;
+    host_epoch: number;
+    owner_player_id: string;
+    you_are_host: boolean;
+    step_down: boolean;
+    event_sequence: number;
+    host_loss_seconds: number;
+    next_heartbeat_ms: number;
+    members: Array<{ player_id: string; present: boolean; connection_state?: string | null; reachability_score?: number | null }>;
+}
+
+export interface MultiplayerLobbyEventsParams {
+    after_sequence?: number;
+    limit?: number;
+    player_id?: string;
+}
+
+export interface MultiplayerSnapshotUploadRequest {
+    host_epoch: number;
+    sequence: number;
+    payload?: string;
+    data?: any;
+    content_type?: string;
+    player_id?: string;
+}
+
+export interface MultiplayerSnapshot {
+    id: string;
+    lobby_id: string;
+    host_epoch: number;
+    sequence: number;
+    size_bytes: number;
+    checksum: string;
+    content_type: string;
+    created_by_player_id: string;
+    created_at?: string | null;
+    payload?: string;
+    current_host_epoch?: number;
+    owner_player_id?: string;
+}
+
+export interface MultiplayerConnectivityRequest {
+    nat_type?: string;
+    reports: Array<{
+        peer_player_id?: string;
+        outcome: 'direct' | 'relay' | 'failed';
+        local_candidate_type?: 'host' | 'srflx' | 'prflx' | 'relay';
+        remote_candidate_type?: 'host' | 'srflx' | 'prflx' | 'relay';
+        relay_protocol?: 'udp' | 'tcp' | 'tls';
+        rtt_ms?: number;
+        relay_bytes?: number;
+        reason?: 'peer_unreachable' | 'relay_unavailable' | 'host_lost' | 'migrating' | 'timeout' | 'closed';
+    }>;
+    player_id?: string;
+}
+
+export interface MultiplayerKickRequest {
+    target_player_id: string;
+    reason?: string;
+    host_epoch?: number;
+    player_id?: string;
+}
+
+export interface MultiplayerInviteRequest {
+    target_player_id: string;
+    message?: string;
+    player_id?: string;
+}
+
+export interface MultiplayerSettings {
+    identity_mode: MultiplayerIdentityMode;
+    realtime_enabled: boolean;
+    turn_enabled: boolean;
+    ice_transport_policy: 'all' | 'relay';
+    relay_quota_gb_per_month: number;
+    host_loss_seconds: number;
+    auto_host_migration: boolean;
+    snapshot_max_bytes: number;
+    title_requests_per_minute: number;
+}
+
+export interface MultiplayerCreatePlayerSessionOptions extends Omit<MultiplayerPlayerSessionOptions, 'title_id'> {
+    title_id: string;
+}
+
 class Multiplayer {
 
     /**
@@ -787,7 +999,7 @@ class Multiplayer {
      * });
      */
     public static searchLobbies<T = MultiplayerLobby[]>(title_id: string, params?: MultiplayerLobbySearchParams): AxiosPromise<Response<T>> {
-        return Requests.processRoute(MultiplayerRoute.routes.searchLobbies, undefined, { title_id }, params);
+        return Multiplayer.request(MultiplayerRoute.routes.searchLobbies, undefined, { title_id }, params);
     }
 
     /**
@@ -811,7 +1023,7 @@ class Multiplayer {
      * });
      */
     public static createLobby<T = MultiplayerLobby>(title_id: string, data: MultiplayerCreateLobbyRequest): AxiosPromise<Response<T>> {
-        return Requests.processRoute(MultiplayerRoute.routes.createLobby, data, { title_id });
+        return Multiplayer.request(MultiplayerRoute.routes.createLobby, data, { title_id });
     }
 
     /**
@@ -824,7 +1036,7 @@ class Multiplayer {
      * @param lobby_id Lobby UUID.
      */
     public static showLobby<T = MultiplayerLobby>(title_id: string, lobby_id: string): AxiosPromise<Response<T>> {
-        return Requests.processRoute(MultiplayerRoute.routes.showLobby, undefined, { title_id, lobby_id });
+        return Multiplayer.request(MultiplayerRoute.routes.showLobby, undefined, { title_id, lobby_id });
     }
 
     /**
@@ -846,7 +1058,7 @@ class Multiplayer {
      * });
      */
     public static joinLobby<T = MultiplayerLobbyMember>(title_id: string, lobby_id: string, data: MultiplayerJoinLobbyRequest): AxiosPromise<Response<T>> {
-        return Requests.processRoute(MultiplayerRoute.routes.joinLobby, data, { title_id, lobby_id });
+        return Multiplayer.request(MultiplayerRoute.routes.joinLobby, data, { title_id, lobby_id });
     }
 
     /**
@@ -861,7 +1073,7 @@ class Multiplayer {
      * @param data Optional player_id for title-token clients.
      */
     public static leaveLobby<T = MultiplayerLobbyMember | null>(title_id: string, lobby_id: string, data?: MultiplayerLeaveLobbyRequest): AxiosPromise<Response<T>> {
-        return Requests.processRoute(MultiplayerRoute.routes.leaveLobby, data, { title_id, lobby_id });
+        return Multiplayer.request(MultiplayerRoute.routes.leaveLobby, data, { title_id, lobby_id });
     }
 
     /**
@@ -876,7 +1088,7 @@ class Multiplayer {
      * @param data Owner identity plus fields to update.
      */
     public static updateLobby<T = MultiplayerLobby>(title_id: string, lobby_id: string, data: MultiplayerUpdateLobbyRequest): AxiosPromise<Response<T>> {
-        return Requests.processRoute(MultiplayerRoute.routes.updateLobby, data, { title_id, lobby_id });
+        return Multiplayer.request(MultiplayerRoute.routes.updateLobby, data, { title_id, lobby_id });
     }
 
     /**
@@ -891,7 +1103,7 @@ class Multiplayer {
      * @param data Server UUID and optional lobby state/joinability updates.
      */
     public static setLobbyServer<T = MultiplayerLobby>(title_id: string, lobby_id: string, data: MultiplayerSetLobbyServerRequest): AxiosPromise<Response<T>> {
-        return Requests.processRoute(MultiplayerRoute.routes.setLobbyServer, data, { title_id, lobby_id });
+        return Multiplayer.request(MultiplayerRoute.routes.setLobbyServer, data, { title_id, lobby_id });
     }
 
     /**
@@ -906,7 +1118,7 @@ class Multiplayer {
      * @param params Optional sequence cursor and limit.
      */
     public static listLobbyMessages<T = MultiplayerLobbyMessage[]>(title_id: string, lobby_id: string, params?: MultiplayerLobbyMessagesParams): AxiosPromise<Response<T>> {
-        return Requests.processRoute(MultiplayerRoute.routes.listLobbyMessages, undefined, { title_id, lobby_id }, params);
+        return Multiplayer.request(MultiplayerRoute.routes.listLobbyMessages, undefined, { title_id, lobby_id }, params);
     }
 
     /**
@@ -927,7 +1139,7 @@ class Multiplayer {
      * });
      */
     public static sendLobbyMessage<T = MultiplayerLobbyMessage>(title_id: string, lobby_id: string, data: MultiplayerSendLobbyMessageRequest): AxiosPromise<Response<T>> {
-        return Requests.processRoute(MultiplayerRoute.routes.sendLobbyMessage, data, { title_id, lobby_id });
+        return Multiplayer.request(MultiplayerRoute.routes.sendLobbyMessage, data, { title_id, lobby_id });
     }
 
     /**
@@ -942,7 +1154,7 @@ class Multiplayer {
      * @param params Optional room filters such as lobby_id, server_id, provider, topology, state, region, and limit.
      */
     public static listVoiceRooms<T = MultiplayerVoiceRoom[]>(title_id: string, params?: MultiplayerVoiceRoomListParams): AxiosPromise<Response<T>> {
-        return Requests.processRoute(MultiplayerRoute.routes.listVoiceRooms, undefined, { title_id }, params);
+        return Multiplayer.request(MultiplayerRoute.routes.listVoiceRooms, undefined, { title_id }, params);
     }
 
     /**
@@ -973,7 +1185,7 @@ class Multiplayer {
      * });
      */
     public static createVoiceRoom<T = MultiplayerVoiceRoomTokenResponse>(title_id: string, data: MultiplayerCreateVoiceRoomRequest): AxiosPromise<Response<T>> {
-        return Requests.processRoute(MultiplayerRoute.routes.createVoiceRoom, data, { title_id });
+        return Multiplayer.request(MultiplayerRoute.routes.createVoiceRoom, data, { title_id });
     }
 
     /**
@@ -987,7 +1199,7 @@ class Multiplayer {
      * @param voice_room_id Voice room UUID.
      */
     public static showVoiceRoom<T = MultiplayerVoiceRoom>(title_id: string, voice_room_id: string): AxiosPromise<Response<T>> {
-        return Requests.processRoute(MultiplayerRoute.routes.showVoiceRoom, undefined, { title_id, voice_room_id });
+        return Multiplayer.request(MultiplayerRoute.routes.showVoiceRoom, undefined, { title_id, voice_room_id });
     }
 
     /**
@@ -1003,7 +1215,7 @@ class Multiplayer {
      * @param data Owner player identity and room fields to update.
      */
     public static updateVoiceRoom<T = MultiplayerVoiceRoom>(title_id: string, voice_room_id: string, data: MultiplayerUpdateVoiceRoomRequest): AxiosPromise<Response<T>> {
-        return Requests.processRoute(MultiplayerRoute.routes.updateVoiceRoom, data, { title_id, voice_room_id });
+        return Multiplayer.request(MultiplayerRoute.routes.updateVoiceRoom, data, { title_id, voice_room_id });
     }
 
     /**
@@ -1019,7 +1231,7 @@ class Multiplayer {
      * @param data Player identity, display name, metadata, and token TTL.
      */
     public static joinVoiceRoom<T = MultiplayerVoiceRoomTokenResponse>(title_id: string, voice_room_id: string, data: MultiplayerJoinVoiceRoomRequest): AxiosPromise<Response<T>> {
-        return Requests.processRoute(MultiplayerRoute.routes.joinVoiceRoom, data, { title_id, voice_room_id });
+        return Multiplayer.request(MultiplayerRoute.routes.joinVoiceRoom, data, { title_id, voice_room_id });
     }
 
     /**
@@ -1033,7 +1245,7 @@ class Multiplayer {
      * @param data Participant voice token and mutable media state.
      */
     public static heartbeatVoice<T = MultiplayerVoiceParticipant>(data: MultiplayerVoiceHeartbeatRequest): AxiosPromise<Response<T>> {
-        return Requests.processRoute(MultiplayerRoute.routes.heartbeatVoice, data);
+        return Multiplayer.request(MultiplayerRoute.routes.heartbeatVoice, data);
     }
 
     /**
@@ -1048,7 +1260,7 @@ class Multiplayer {
      * @param data Participant voice token.
      */
     public static leaveVoice<T = MultiplayerVoiceParticipant>(data: MultiplayerVoiceLeaveRequest): AxiosPromise<Response<T>> {
-        return Requests.processRoute(MultiplayerRoute.routes.leaveVoice, data);
+        return Multiplayer.request(MultiplayerRoute.routes.leaveVoice, data);
     }
 
     /**
@@ -1070,7 +1282,7 @@ class Multiplayer {
      * });
      */
     public static sendVoicePacket<T = MultiplayerVoicePacket>(data: MultiplayerVoicePacketRequest): AxiosPromise<Response<T>> {
-        return Requests.processRoute(MultiplayerRoute.routes.sendVoicePacket, data);
+        return Multiplayer.request(MultiplayerRoute.routes.sendVoicePacket, data);
     }
 
     /**
@@ -1084,7 +1296,7 @@ class Multiplayer {
      * @param data Participant token, optional sequence cursor, limit, and self-exclusion flag.
      */
     public static pollVoicePackets<T = MultiplayerVoicePacket[]>(data: MultiplayerVoicePollRequest): AxiosPromise<Response<T>> {
-        return Requests.processRoute(MultiplayerRoute.routes.pollVoicePackets, data);
+        return Multiplayer.request(MultiplayerRoute.routes.pollVoicePackets, data);
     }
 
     /**
@@ -1098,7 +1310,7 @@ class Multiplayer {
      * @param params Optional server browser filters.
      */
     public static browseServers<T = MultiplayerServer[]>(title_id: string, params?: MultiplayerServerBrowserParams): AxiosPromise<Response<T>> {
-        return Requests.processRoute(MultiplayerRoute.routes.browseServers, undefined, { title_id }, params);
+        return Multiplayer.request(MultiplayerRoute.routes.browseServers, undefined, { title_id }, params);
     }
 
     /**
@@ -1126,7 +1338,7 @@ class Multiplayer {
      * });
      */
     public static registerServer<T = MultiplayerRegisterServerResponse>(title_id: string, data: MultiplayerRegisterServerRequest): AxiosPromise<Response<T>> {
-        return Requests.processRoute(MultiplayerRoute.routes.registerServer, data, { title_id });
+        return Multiplayer.request(MultiplayerRoute.routes.registerServer, data, { title_id });
     }
 
     /**
@@ -1142,7 +1354,7 @@ class Multiplayer {
      * @param data Server token and optional mutable server state.
      */
     public static heartbeatServer<T = MultiplayerServer>(title_id: string, server_id: string, data: MultiplayerServerHeartbeatRequest): AxiosPromise<Response<T>> {
-        return Requests.processRoute(MultiplayerRoute.routes.heartbeatServer, data, { title_id, server_id });
+        return Multiplayer.request(MultiplayerRoute.routes.heartbeatServer, data, { title_id, server_id });
     }
 
     /**
@@ -1158,7 +1370,7 @@ class Multiplayer {
      * @param data Optional player/lobby identity and reservation TTL.
      */
     public static reserveServer<T = MultiplayerReserveServerResponse>(title_id: string, server_id: string, data?: MultiplayerReserveServerRequest): AxiosPromise<Response<T>> {
-        return Requests.processRoute(MultiplayerRoute.routes.reserveServer, data, { title_id, server_id });
+        return Multiplayer.request(MultiplayerRoute.routes.reserveServer, data, { title_id, server_id });
     }
 
     /**
@@ -1172,7 +1384,7 @@ class Multiplayer {
      * @param data Reservation token and optional state/TTL.
      */
     public static heartbeatSession<T = MultiplayerSession>(data: MultiplayerSessionHeartbeatRequest): AxiosPromise<Response<T>> {
-        return Requests.processRoute(MultiplayerRoute.routes.heartbeatSession, data);
+        return Multiplayer.request(MultiplayerRoute.routes.heartbeatSession, data);
     }
 
     /**
@@ -1186,7 +1398,7 @@ class Multiplayer {
      * @param data Reservation token returned by `reserveServer`.
      */
     public static releaseSession<T = MultiplayerSession>(data: MultiplayerSessionReleaseRequest): AxiosPromise<Response<T>> {
-        return Requests.processRoute(MultiplayerRoute.routes.releaseSession, data);
+        return Multiplayer.request(MultiplayerRoute.routes.releaseSession, data);
     }
 
     /**
@@ -1201,7 +1413,7 @@ class Multiplayer {
      * @param data Player identity, optional remote identity, and TTL.
      */
     public static issueAuthTicket<T = MultiplayerIssueAuthTicketResponse>(title_id: string, data?: MultiplayerIssueAuthTicketRequest): AxiosPromise<Response<T>> {
-        return Requests.processRoute(MultiplayerRoute.routes.issueAuthTicket, data, { title_id });
+        return Multiplayer.request(MultiplayerRoute.routes.issueAuthTicket, data, { title_id });
     }
 
     /**
@@ -1216,7 +1428,7 @@ class Multiplayer {
      * @param data Ticket, optional remote identity check, and consume flag.
      */
     public static validateAuthTicket<T = MultiplayerValidateAuthTicketResponse>(title_id: string, data: MultiplayerValidateAuthTicketRequest): AxiosPromise<Response<T>> {
-        return Requests.processRoute(MultiplayerRoute.routes.validateAuthTicket, data, { title_id });
+        return Multiplayer.request(MultiplayerRoute.routes.validateAuthTicket, data, { title_id });
     }
 
     /**
@@ -1231,7 +1443,7 @@ class Multiplayer {
      * @param data Server token, player auth ticket, optional remote identity, and consume flag.
      */
     public static validateAuthTicketForServer<T = MultiplayerValidateAuthTicketResponse>(title_id: string, server_id: string, data: MultiplayerValidateAuthTicketForServerRequest): AxiosPromise<Response<T>> {
-        return Requests.processRoute(MultiplayerRoute.routes.validateAuthTicketForServer, data, { title_id, server_id });
+        return Multiplayer.request(MultiplayerRoute.routes.validateAuthTicketForServer, data, { title_id, server_id });
     }
 
     /**
@@ -1244,7 +1456,7 @@ class Multiplayer {
      * @param params Optional player and favorite/history filter.
      */
     public static listFavorites<T = MultiplayerServerFavorite[]>(title_id: string, params?: MultiplayerFavoritesParams): AxiosPromise<Response<T>> {
-        return Requests.processRoute(MultiplayerRoute.routes.listFavorites, undefined, { title_id }, params);
+        return Multiplayer.request(MultiplayerRoute.routes.listFavorites, undefined, { title_id }, params);
     }
 
     /**
@@ -1258,7 +1470,7 @@ class Multiplayer {
      * @param data Favorite/history target and optional metadata.
      */
     public static addFavorite<T = MultiplayerServerFavorite>(title_id: string, data: MultiplayerFavoriteRequest): AxiosPromise<Response<T>> {
-        return Requests.processRoute(MultiplayerRoute.routes.addFavorite, data, { title_id });
+        return Multiplayer.request(MultiplayerRoute.routes.addFavorite, data, { title_id });
     }
 
     /**
@@ -1274,7 +1486,7 @@ class Multiplayer {
      * @param params Optional player_id for title-token clients.
      */
     public static deleteFavorite<T = MultiplayerDeleteFavoriteResponse>(title_id: string, favorite_id: string, params?: MultiplayerDeleteFavoriteParams): AxiosPromise<Response<T>> {
-        return Requests.processRoute(MultiplayerRoute.routes.deleteFavorite, undefined, { title_id, favorite_id }, params);
+        return Multiplayer.request(MultiplayerRoute.routes.deleteFavorite, undefined, { title_id, favorite_id }, params);
     }
 
     // -----------------------------------------------------------------------
@@ -1290,7 +1502,7 @@ class Multiplayer {
      * Multiplayer.listRealms('title-uuid', { region: 'us-central', status: 'active' });
      */
     public static listRealms<T = MultiplayerRealm[]>(title_id: string, params?: MultiplayerRealmListParams): AxiosPromise<Response<T>> {
-        return Requests.processRoute(MultiplayerRoute.routes.listRealms, undefined, { title_id }, params);
+        return Multiplayer.request(MultiplayerRoute.routes.listRealms, undefined, { title_id }, params);
     }
 
     /**
@@ -1302,7 +1514,7 @@ class Multiplayer {
      * Multiplayer.createRealm('title-uuid', { name: 'Aurora', region: 'us-central', population_cap: 5000, recommended: true });
      */
     public static createRealm<T = MultiplayerRealm>(title_id: string, data: MultiplayerCreateRealmRequest): AxiosPromise<Response<T>> {
-        return Requests.processRoute(MultiplayerRoute.routes.createRealm, data, { title_id });
+        return Multiplayer.request(MultiplayerRoute.routes.createRealm, data, { title_id });
     }
 
     /**
@@ -1312,7 +1524,7 @@ class Multiplayer {
      * @param realm_id Realm UUID.
      */
     public static showRealm<T = MultiplayerRealm>(title_id: string, realm_id: string): AxiosPromise<Response<T>> {
-        return Requests.processRoute(MultiplayerRoute.routes.showRealm, undefined, { title_id, realm_id });
+        return Multiplayer.request(MultiplayerRoute.routes.showRealm, undefined, { title_id, realm_id });
     }
 
     /**
@@ -1323,7 +1535,7 @@ class Multiplayer {
      * @param data Fields to update.
      */
     public static updateRealm<T = MultiplayerRealm>(title_id: string, realm_id: string, data: MultiplayerUpdateRealmRequest): AxiosPromise<Response<T>> {
-        return Requests.processRoute(MultiplayerRoute.routes.updateRealm, data, { title_id, realm_id });
+        return Multiplayer.request(MultiplayerRoute.routes.updateRealm, data, { title_id, realm_id });
     }
 
     /**
@@ -1334,7 +1546,7 @@ class Multiplayer {
      * @param params Optional zone_type filter.
      */
     public static listZones<T = MultiplayerZone[]>(title_id: string, realm_id: string, params?: MultiplayerZoneListParams): AxiosPromise<Response<T>> {
-        return Requests.processRoute(MultiplayerRoute.routes.listZones, undefined, { title_id, realm_id }, params);
+        return Multiplayer.request(MultiplayerRoute.routes.listZones, undefined, { title_id, realm_id }, params);
     }
 
     /**
@@ -1353,7 +1565,7 @@ class Multiplayer {
      * });
      */
     public static createZone<T = MultiplayerZone>(title_id: string, realm_id: string, data: MultiplayerCreateZoneRequest): AxiosPromise<Response<T>> {
-        return Requests.processRoute(MultiplayerRoute.routes.createZone, data, { title_id, realm_id });
+        return Multiplayer.request(MultiplayerRoute.routes.createZone, data, { title_id, realm_id });
     }
 
     /**
@@ -1364,7 +1576,7 @@ class Multiplayer {
      * @param params Optional state filter.
      */
     public static listInstances<T = MultiplayerInstance[]>(title_id: string, zone_id: string, params?: MultiplayerInstanceListParams): AxiosPromise<Response<T>> {
-        return Requests.processRoute(MultiplayerRoute.routes.listInstances, undefined, { title_id, zone_id }, params);
+        return Multiplayer.request(MultiplayerRoute.routes.listInstances, undefined, { title_id, zone_id }, params);
     }
 
     /**
@@ -1374,7 +1586,7 @@ class Multiplayer {
      * @param instance_id Instance UUID.
      */
     public static showInstance<T = MultiplayerInstance>(title_id: string, instance_id: string): AxiosPromise<Response<T>> {
-        return Requests.processRoute(MultiplayerRoute.routes.showInstance, undefined, { title_id, instance_id });
+        return Multiplayer.request(MultiplayerRoute.routes.showInstance, undefined, { title_id, instance_id });
     }
 
     /**
@@ -1389,7 +1601,7 @@ class Multiplayer {
      * Multiplayer.listInstancePresence('title-uuid', 'instance-uuid', { grid_cell: '12:8', radius: 1 });
      */
     public static listInstancePresence<T = MultiplayerPresence[]>(title_id: string, instance_id: string, params?: MultiplayerInstancePresenceParams): AxiosPromise<Response<T>> {
-        return Requests.processRoute(MultiplayerRoute.routes.listInstancePresence, undefined, { title_id, instance_id }, params);
+        return Multiplayer.request(MultiplayerRoute.routes.listInstancePresence, undefined, { title_id, instance_id }, params);
     }
 
     /**
@@ -1409,7 +1621,7 @@ class Multiplayer {
      * });
      */
     public static enterZone<T = MultiplayerEnterZoneResponse>(title_id: string, data: MultiplayerEnterZoneRequest): AxiosPromise<Response<T>> {
-        return Requests.processRoute(MultiplayerRoute.routes.enterZone, data, { title_id });
+        return Multiplayer.request(MultiplayerRoute.routes.enterZone, data, { title_id });
     }
 
     /**
@@ -1420,7 +1632,7 @@ class Multiplayer {
      * @param data New position/status for the player.
      */
     public static updatePresence<T = MultiplayerPresence>(title_id: string, data: MultiplayerUpdatePresenceRequest): AxiosPromise<Response<T>> {
-        return Requests.processRoute(MultiplayerRoute.routes.updatePresence, data, { title_id });
+        return Multiplayer.request(MultiplayerRoute.routes.updatePresence, data, { title_id });
     }
 
     /**
@@ -1430,7 +1642,7 @@ class Multiplayer {
      * @param data Optional player_id for title-token clients.
      */
     public static leaveWorld<T = MultiplayerPresence>(title_id: string, data?: MultiplayerLeaveWorldRequest): AxiosPromise<Response<T>> {
-        return Requests.processRoute(MultiplayerRoute.routes.leaveWorld, data, { title_id });
+        return Multiplayer.request(MultiplayerRoute.routes.leaveWorld, data, { title_id });
     }
 
     // -----------------------------------------------------------------------
@@ -1448,7 +1660,7 @@ class Multiplayer {
      * Multiplayer.enqueueTicket('title-uuid', { player_id: 'steam:765...', queue: 'ranked_2v2', skill: 1840, region: 'us-central' });
      */
     public static enqueueTicket<T = MultiplayerMatchmakingTicket>(title_id: string, data: MultiplayerEnqueueTicketRequest): AxiosPromise<Response<T>> {
-        return Requests.processRoute(MultiplayerRoute.routes.enqueueTicket, data, { title_id });
+        return Multiplayer.request(MultiplayerRoute.routes.enqueueTicket, data, { title_id });
     }
 
     /**
@@ -1459,7 +1671,7 @@ class Multiplayer {
      * @param ticket_id Ticket UUID.
      */
     public static showTicket<T = MultiplayerMatchmakingTicket>(title_id: string, ticket_id: string): AxiosPromise<Response<T>> {
-        return Requests.processRoute(MultiplayerRoute.routes.showTicket, undefined, { title_id, ticket_id });
+        return Multiplayer.request(MultiplayerRoute.routes.showTicket, undefined, { title_id, ticket_id });
     }
 
     /**
@@ -1469,7 +1681,7 @@ class Multiplayer {
      * @param ticket_id Ticket UUID.
      */
     public static cancelTicket<T = MultiplayerMatchmakingTicket>(title_id: string, ticket_id: string): AxiosPromise<Response<T>> {
-        return Requests.processRoute(MultiplayerRoute.routes.cancelTicket, undefined, { title_id, ticket_id });
+        return Multiplayer.request(MultiplayerRoute.routes.cancelTicket, undefined, { title_id, ticket_id });
     }
 
     // -----------------------------------------------------------------------
@@ -1488,7 +1700,7 @@ class Multiplayer {
      * Multiplayer.negotiateRealtime('title-uuid', { player_id: 'steam:765...', scopes: [{ type: 'instance', id: 'instance-uuid' }] });
      */
     public static negotiateRealtime<T = MultiplayerRealtimeNegotiateResponse>(title_id: string, data?: MultiplayerRealtimeNegotiateRequest): AxiosPromise<Response<T>> {
-        return Requests.processRoute(MultiplayerRoute.routes.negotiateRealtime, data, { title_id });
+        return Multiplayer.request(MultiplayerRoute.routes.negotiateRealtime, data, { title_id });
     }
 
     /**
@@ -1498,7 +1710,7 @@ class Multiplayer {
      * @param params Optional scope/player/source filters and active_only.
      */
     public static listBans<T = MultiplayerBan[]>(title_id: string, params?: MultiplayerBanListParams): AxiosPromise<Response<T>> {
-        return Requests.processRoute(MultiplayerRoute.routes.listBans, undefined, { title_id }, params);
+        return Multiplayer.request(MultiplayerRoute.routes.listBans, undefined, { title_id }, params);
     }
 
     /**
@@ -1511,7 +1723,7 @@ class Multiplayer {
      * Multiplayer.createBan('title-uuid', { player_id: 'steam:765...', scope: 'title', reason: 'Cheating: aimbot' });
      */
     public static createBan<T = MultiplayerBan>(title_id: string, data: MultiplayerCreateBanRequest): AxiosPromise<Response<T>> {
-        return Requests.processRoute(MultiplayerRoute.routes.createBan, data, { title_id });
+        return Multiplayer.request(MultiplayerRoute.routes.createBan, data, { title_id });
     }
 
     /**
@@ -1521,7 +1733,184 @@ class Multiplayer {
      * @param ban_id Ban UUID.
      */
     public static deleteBan<T = MultiplayerDeleteBanResponse>(title_id: string, ban_id: string): AxiosPromise<Response<T>> {
-        return Requests.processRoute(MultiplayerRoute.routes.deleteBan, undefined, { title_id, ban_id });
+        return Multiplayer.request(MultiplayerRoute.routes.deleteBan, undefined, { title_id, ban_id });
+    }
+
+    // ----- Player Session Token (verified identity) --------------------------
+
+    private static playerToken: string | null = null;
+
+    private static runtime: MultiplayerRuntimeContext = {
+        getToken: () => Multiplayer.playerToken,
+        setToken: (token: string | null) => { Multiplayer.playerToken = token; },
+    };
+
+    /** Disconnect reason codes your UI must handle (show Retry and Leave). */
+    public static disconnectReasons: MultiplayerDisconnectReason[] = MULTIPLAYER_DISCONNECT_REASONS;
+
+    /**
+     * Use this Player Session Token on every multiplayer call
+     * (sent as X-Glitch-Player-Token next to the title token). createPlayerSession
+     * sets and refreshes it for you.
+     */
+    public static setPlayerToken(token: string | null): void {
+        Multiplayer.playerToken = token;
+    }
+
+    public static getPlayerToken(): string | null {
+        return Multiplayer.playerToken;
+    }
+
+    public static clearPlayerToken(): void {
+        Multiplayer.playerToken = null;
+    }
+
+    private static request<T>(route: Route, data?: object, routeReplace?: { [key: string]: any }, params?: Record<string, any>): AxiosPromise<Response<T>> {
+        if (!Multiplayer.playerToken) {
+            return Requests.processRoute<T>(route, data, routeReplace, params);
+        }
+        return Requests.processRoute<T>(route, data, routeReplace, params, { headers: { [PLAYER_TOKEN_HEADER]: Multiplayer.playerToken } });
+    }
+
+    /**
+     * Get a verified identity and keep it fresh. Generates a non-extractable
+     * proof key (Ed25519, or P-256 where Ed25519 is unavailable), issues a guest
+     * PST bound to install_id (or an account PST with user_token), stores
+     * guest_secret (localStorage by default), sets the player token for all
+     * Multiplayer calls, and refreshes it before refresh_before.
+     *
+     * @example
+     * const session = await Multiplayer.createPlayerSession({ title_id, install_id });
+     * session.playerId; // "guest_..."
+     */
+    public static createPlayerSession(options: MultiplayerCreatePlayerSessionOptions): Promise<MultiplayerPlayerSession> {
+        return new MultiplayerPlayerSession(Multiplayer.runtime, options).start();
+    }
+
+    /**
+     * Verify another player's PST and their signature over your nonce before
+     * trusting their player_id. Default asks Glitch (also checks bans);
+     * offline: true verifies against the JWKS locally (no ban check).
+     */
+    public static verifyPeerIdentity(args: { title_id: string; player_token: string; nonce: string; proof?: string; offline?: boolean }): Promise<MultiplayerPeerVerification> {
+        return verifyPeerIdentity(Multiplayer.runtime, args);
+    }
+
+    /**
+     * Subscribe to a lobby's ordered events. Uses the realtime WebSocket when the
+     * game has it, otherwise (or when the socket drops) polls events with
+     * ETag/304 and after_sequence, and catches up after every reconnect. Each
+     * event is delivered once, in sequence order.
+     */
+    public static connectLobbyEvents(options: MultiplayerLobbyEventsOptions): Promise<MultiplayerLobbyEventStream> {
+        return connectLobbyEvents(Multiplayer.runtime, options);
+    }
+
+    /**
+     * Heartbeat a lobby at the server's next_heartbeat_ms. Hosts pass asHost and
+     * hostEpoch; onStepDown fires when a newer host exists.
+     */
+    public static startLobbyHeartbeat(options: MultiplayerLobbyHeartbeatOptions): MultiplayerLobbyHeartbeat {
+        return startLobbyHeartbeat(Multiplayer.runtime, options);
+    }
+
+    /**
+     * Create an RTCPeerConnection with this player's own STUN/TURN credentials.
+     * Refreshes them and calls restartIce() before they expire; onReason gets
+     * peer_unreachable or relay_unavailable when the connection fails.
+     */
+    public static createPeerConnection(options: MultiplayerPeerConnectionOptions): Promise<MultiplayerPeerConnection> {
+        return createPeerConnection(Multiplayer.runtime, options);
+    }
+
+    /** Public keys for verifying PSTs offline (select by kid). */
+    public static getPlayerJwks<T = { keys: Array<Record<string, string>> }>(title_id: string): AxiosPromise<Response<T>> {
+        return Multiplayer.request(MultiplayerRoute.routes.getPlayerJwks, undefined, { title_id });
+    }
+
+    /** Issue a guest PST bound to install_id (title token). Store the returned guest_secret. */
+    public static issueGuestIdentity<T = MultiplayerPlayerTokenResponse>(title_id: string, data: MultiplayerGuestIdentityRequest): AxiosPromise<Response<T>> {
+        return Multiplayer.request(MultiplayerRoute.routes.issueGuestIdentity, data, { title_id });
+    }
+
+    /** Issue an account PST; the configured auth token must be the player's Glitch user JWT. */
+    public static issueAccountIdentity<T = MultiplayerPlayerTokenResponse>(title_id: string, data: MultiplayerAccountIdentityRequest): AxiosPromise<Response<T>> {
+        return Multiplayer.request(MultiplayerRoute.routes.issueAccountIdentity, data, { title_id });
+    }
+
+    /** Hosted login: create a one-time claim code for return_origin (user JWT). */
+    public static createIdentityHandoff<T = any>(title_id: string, data: MultiplayerIdentityHandoffRequest): AxiosPromise<Response<T>> {
+        return Multiplayer.request(MultiplayerRoute.routes.createIdentityHandoff, data, { title_id });
+    }
+
+    /** Hosted login: exchange the claim code for an account PST (title token). */
+    public static claimIdentityHandoff<T = MultiplayerPlayerTokenResponse>(title_id: string, data: MultiplayerIdentityClaimRequest): AxiosPromise<Response<T>> {
+        return Multiplayer.request(MultiplayerRoute.routes.claimIdentityHandoff, data, { title_id });
+    }
+
+    /** Refresh the current PST; proof signs "glitch-pst-refresh:{jti}". */
+    public static refreshPlayerToken<T = MultiplayerPlayerTokenResponse>(title_id: string, data: MultiplayerRefreshPlayerTokenRequest): AxiosPromise<Response<T>> {
+        return Multiplayer.request(MultiplayerRoute.routes.refreshPlayerToken, data, { title_id });
+    }
+
+    /** Server-side check of a peer's PST, nonce proof and bans. */
+    public static verifyPlayerToken<T = MultiplayerPeerVerification>(title_id: string, data: MultiplayerVerifyPlayerTokenRequest): AxiosPromise<Response<T>> {
+        return Multiplayer.request(MultiplayerRoute.routes.verifyPlayerToken, data, { title_id });
+    }
+
+    /** STUN + per-player TURN credentials for RTCPeerConnection. */
+    public static getIceServers<T = MultiplayerIceServersData>(title_id: string, data?: { lobby_id?: string }): AxiosPromise<Response<T>> {
+        return Multiplayer.request(MultiplayerRoute.routes.getIceServers, data || {}, { title_id });
+    }
+
+    /** Lobby presence heartbeat; returns host_epoch and step_down. */
+    public static heartbeatLobby<T = MultiplayerLobbyHeartbeatStatus>(title_id: string, lobby_id: string, data?: MultiplayerLobbyHeartbeatRequest): AxiosPromise<Response<T>> {
+        return Multiplayer.request(MultiplayerRoute.routes.heartbeatLobby, data || {}, { title_id, lobby_id });
+    }
+
+    /** Ordered lobby events after a sequence (polling fallback / catch-up). */
+    public static listLobbyEvents<T = MultiplayerLobbyEventEnvelope[]>(title_id: string, lobby_id: string, params?: MultiplayerLobbyEventsParams): AxiosPromise<Response<T>> {
+        return Multiplayer.request(MultiplayerRoute.routes.listLobbyEvents, undefined, { title_id, lobby_id }, params);
+    }
+
+    /** Host-only snapshot upload, fenced by host_epoch. */
+    public static uploadLobbySnapshot<T = MultiplayerSnapshot>(title_id: string, lobby_id: string, data: MultiplayerSnapshotUploadRequest): AxiosPromise<Response<T>> {
+        return Multiplayer.request(MultiplayerRoute.routes.uploadLobbySnapshot, data, { title_id, lobby_id });
+    }
+
+    /** Latest snapshot (members only); payload is base64. */
+    public static getLatestLobbySnapshot<T = MultiplayerSnapshot>(title_id: string, lobby_id: string): AxiosPromise<Response<T>> {
+        return Multiplayer.request(MultiplayerRoute.routes.getLatestLobbySnapshot, undefined, { title_id, lobby_id });
+    }
+
+    /** Report direct/relay/failed outcomes; feeds host election and health. */
+    public static reportConnectivity<T = { recorded: number; reachability_score: number }>(title_id: string, lobby_id: string, data: MultiplayerConnectivityRequest): AxiosPromise<Response<T>> {
+        return Multiplayer.request(MultiplayerRoute.routes.reportConnectivity, data, { title_id, lobby_id });
+    }
+
+    /** Host removes a member (send host_epoch). */
+    public static kickLobbyMember<T = MultiplayerLobbyMember>(title_id: string, lobby_id: string, data: MultiplayerKickRequest): AxiosPromise<Response<T>> {
+        return Multiplayer.request(MultiplayerRoute.routes.kickLobbyMember, data, { title_id, lobby_id });
+    }
+
+    /** Invite a player to the lobby (delivered over realtime). */
+    public static invitePlayer<T = { invited: boolean; delivered_realtime: boolean }>(title_id: string, lobby_id: string, data: MultiplayerInviteRequest): AxiosPromise<Response<T>> {
+        return Multiplayer.request(MultiplayerRoute.routes.invitePlayer, data, { title_id, lobby_id });
+    }
+
+    /** Per-game multiplayer settings (title administrator JWT). */
+    public static getMultiplayerSettings<T = MultiplayerSettings>(title_id: string): AxiosPromise<Response<T>> {
+        return Multiplayer.request(MultiplayerRoute.routes.getMultiplayerSettings, undefined, { title_id });
+    }
+
+    /** Change per-game multiplayer settings (title administrator JWT). */
+    public static updateMultiplayerSettings<T = MultiplayerSettings>(title_id: string, data: Partial<MultiplayerSettings>): AxiosPromise<Response<T>> {
+        return Multiplayer.request(MultiplayerRoute.routes.updateMultiplayerSettings, data, { title_id });
+    }
+
+    /** Connection shares, relay usage, migrations, 429s and unverified share. */
+    public static getMultiplayerHealth<T = any>(title_id: string, params?: { hours?: number }): AxiosPromise<Response<T>> {
+        return Multiplayer.request(MultiplayerRoute.routes.getMultiplayerHealth, undefined, { title_id }, params);
     }
 
 }

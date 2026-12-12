@@ -63,6 +63,20 @@ PERFORMANCE OF THIS SOFTWARE.
 ***************************************************************************** */
 /* global Reflect, Promise, SuppressedError, Symbol */
 
+var extendStatics = function(d, b) {
+    extendStatics = Object.setPrototypeOf ||
+        ({ __proto__: [] } instanceof Array && function (d, b) { d.__proto__ = b; }) ||
+        function (d, b) { for (var p in b) if (Object.prototype.hasOwnProperty.call(b, p)) d[p] = b[p]; };
+    return extendStatics(d, b);
+};
+
+function __extends(d, b) {
+    if (typeof b !== "function" && b !== null)
+        throw new TypeError("Class extends value " + String(b) + " is not a constructor or null");
+    extendStatics(d, b);
+    function __() { this.constructor = d; }
+    d.prototype = b === null ? Object.create(b) : (__.prototype = b.prototype, new __());
+}
 
 var __assign = function() {
     __assign = Object.assign || function __assign(t) {
@@ -37941,24 +37955,1014 @@ var MultiplayerRoute = /** @class */ (function () {
         listBans: { url: '/titles/{title_id}/multiplayer/bans', method: HTTP_METHODS.GET },
         createBan: { url: '/titles/{title_id}/multiplayer/bans', method: HTTP_METHODS.POST },
         deleteBan: { url: '/titles/{title_id}/multiplayer/bans/{ban_id}', method: HTTP_METHODS.DELETE },
+        // Verified player identity (Player Session Tokens).
+        getPlayerJwks: { url: '/titles/{title_id}/multiplayer/.well-known/jwks.json', method: HTTP_METHODS.GET },
+        issueGuestIdentity: { url: '/titles/{title_id}/multiplayer/identity/guest', method: HTTP_METHODS.POST },
+        issueAccountIdentity: { url: '/titles/{title_id}/multiplayer/identity/account', method: HTTP_METHODS.POST },
+        createIdentityHandoff: { url: '/titles/{title_id}/multiplayer/identity/handoffs', method: HTTP_METHODS.POST },
+        claimIdentityHandoff: { url: '/titles/{title_id}/multiplayer/identity/claim', method: HTTP_METHODS.POST },
+        refreshPlayerToken: { url: '/titles/{title_id}/multiplayer/identity/refresh', method: HTTP_METHODS.POST },
+        verifyPlayerToken: { url: '/titles/{title_id}/multiplayer/identity/verify', method: HTTP_METHODS.POST },
+        // ICE/TURN, heartbeat/host migration, events, snapshots, connectivity.
+        getIceServers: { url: '/titles/{title_id}/multiplayer/ice-servers', method: HTTP_METHODS.POST },
+        heartbeatLobby: { url: '/titles/{title_id}/multiplayer/lobbies/{lobby_id}/heartbeat', method: HTTP_METHODS.POST },
+        listLobbyEvents: { url: '/titles/{title_id}/multiplayer/lobbies/{lobby_id}/events', method: HTTP_METHODS.GET },
+        uploadLobbySnapshot: { url: '/titles/{title_id}/multiplayer/lobbies/{lobby_id}/snapshots', method: HTTP_METHODS.POST },
+        getLatestLobbySnapshot: { url: '/titles/{title_id}/multiplayer/lobbies/{lobby_id}/snapshots/latest', method: HTTP_METHODS.GET },
+        reportConnectivity: { url: '/titles/{title_id}/multiplayer/lobbies/{lobby_id}/connectivity', method: HTTP_METHODS.POST },
+        kickLobbyMember: { url: '/titles/{title_id}/multiplayer/lobbies/{lobby_id}/kick', method: HTTP_METHODS.POST },
+        invitePlayer: { url: '/titles/{title_id}/multiplayer/lobbies/{lobby_id}/invite', method: HTTP_METHODS.POST },
+        // Developer settings and health (title administrator JWT).
+        getMultiplayerSettings: { url: '/titles/{title_id}/multiplayer/settings', method: HTTP_METHODS.GET },
+        updateMultiplayerSettings: { url: '/titles/{title_id}/multiplayer/settings', method: HTTP_METHODS.PUT },
+        getMultiplayerHealth: { url: '/titles/{title_id}/multiplayer/health', method: HTTP_METHODS.GET },
     };
     return MultiplayerRoute;
 }());
 
 /**
- * Steam-style multiplayer APIs for Glitch titles.
+ * Runtime helpers for Glitch multiplayer: verified player identity (PST with
+ * proof of possession), lobby events over Azure Web PubSub with a polling
+ * fallback, lobby heartbeats with host fencing, and WebRTC peer connections
+ * with per-player ICE/TURN credentials that are refreshed before they expire.
  *
- * The multiplayer surface is split into three groups:
- * lobby coordination, voice coordination, server browser/reservations, and short-lived auth tickets.
- * User JWTs can infer the player from the authenticated user. Title-token clients
- * and game clients without a Glitch user session should pass a stable `player_id`.
- * Dedicated servers use `server_token` on heartbeat and server-side ticket validation
- * so they do not need to hold a user JWT or title token.
- *
- * These endpoints are intentionally database-agnostic from the SDK's point of view:
- * callers work with public identifiers, metadata objects, and lifecycle events,
- * while the backend owns how those records are stored.
+ * Exposed through Glitch.api.Multiplayer (createPlayerSession,
+ * connectLobbyEvents, startLobbyHeartbeat, createPeerConnection,
+ * verifyPeerIdentity). Uses fetch and WebCrypto; never logs tokens or
+ * credentials.
  */
+var PLAYER_TOKEN_HEADER = 'X-Glitch-Player-Token';
+var REFRESH_PROOF_PREFIX = 'glitch-pst-refresh:';
+var PEER_PROOF_PREFIX = 'glitch-pst-proof:';
+var MULTIPLAYER_DISCONNECT_REASONS = ['peer_unreachable', 'relay_unavailable', 'host_lost', 'migrating'];
+var MultiplayerApiError = /** @class */ (function (_super) {
+    __extends(MultiplayerApiError, _super);
+    function MultiplayerApiError(status, body) {
+        var _this = _super.call(this, (body && body.message) || "Glitch multiplayer request failed with ".concat(status)) || this;
+        _this.name = 'MultiplayerApiError';
+        _this.status = status;
+        _this.body = body;
+        _this.error_code = (body && body.error_code) || null;
+        _this.retry_after = body && typeof body.retry_after === 'number' ? body.retry_after : null;
+        return _this;
+    }
+    return MultiplayerApiError;
+}(Error));
+function mpCall(ctx, method, path, options) {
+    if (options === void 0) { options = {}; }
+    return __awaiter$1(this, void 0, void 0, function () {
+        var base, headers, auth, token, response, etag, body;
+        return __generator(this, function (_a) {
+            switch (_a.label) {
+                case 0:
+                    base = (Config.getBaseUrl() || 'https://api.glitch.fun/api').replace(/\/+$/, '');
+                    headers = { Accept: 'application/json' };
+                    auth = options.authToken || Config.getAuthToken();
+                    if (auth) {
+                        headers['Authorization'] = "Bearer ".concat(auth);
+                    }
+                    token = ctx.getToken();
+                    if (token) {
+                        headers[PLAYER_TOKEN_HEADER] = token;
+                    }
+                    if (options.body !== undefined) {
+                        headers['Content-Type'] = 'application/json';
+                    }
+                    Object.assign(headers, options.headers || {});
+                    return [4 /*yield*/, fetch(base + path, {
+                            method: method,
+                            headers: headers,
+                            body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+                        })];
+                case 1:
+                    response = _a.sent();
+                    etag = response.headers && typeof response.headers.get === 'function' ? response.headers.get('ETag') : null;
+                    if (response.status === 304 && options.allowNotModified) {
+                        return [2 /*return*/, { status: 304, body: null, etag: etag }];
+                    }
+                    body = null;
+                    _a.label = 2;
+                case 2:
+                    _a.trys.push([2, 4, , 5]);
+                    return [4 /*yield*/, response.json()];
+                case 3:
+                    body = _a.sent();
+                    return [3 /*break*/, 5];
+                case 4:
+                    _a.sent();
+                    body = null;
+                    return [3 /*break*/, 5];
+                case 5:
+                    if (response.status < 200 || response.status >= 300) {
+                        throw new MultiplayerApiError(response.status, body);
+                    }
+                    return [2 /*return*/, { status: response.status, body: body, etag: etag }];
+            }
+        });
+    });
+}
+// ----- encoding + WebCrypto ------------------------------------------------
+function base64UrlEncode(bytes) {
+    var binary = '';
+    for (var i = 0; i < bytes.length; i++) {
+        binary += String.fromCharCode(bytes[i]);
+    }
+    return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function base64UrlDecode(value) {
+    var padded = value.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((value.length + 3) % 4);
+    var binary = atob(padded);
+    var bytes = new Uint8Array(binary.length);
+    for (var i = 0; i < binary.length; i++) {
+        bytes[i] = binary.charCodeAt(i);
+    }
+    return bytes;
+}
+/** Decodes a JWT payload without verifying it (to read jti/exp of your own token). */
+function decodeJwtPayload(token) {
+    var part = token.split('.')[1] || '';
+    return JSON.parse(new TextDecoder().decode(base64UrlDecode(part)));
+}
+function subtle() {
+    var c = globalThis.crypto;
+    if (!c || !c.subtle) {
+        throw new Error('Glitch multiplayer identity needs WebCrypto (crypto.subtle). Use HTTPS or a current runtime.');
+    }
+    return c.subtle;
+}
+/**
+ * Generates the proof-of-possession key pair. The private key is
+ * non-extractable; only the public JWK is ever sent to Glitch.
+ */
+function generateProofKey() {
+    return __awaiter$1(this, void 0, void 0, function () {
+        var s, pair, jwk, pair, jwk;
+        return __generator(this, function (_a) {
+            switch (_a.label) {
+                case 0:
+                    s = subtle();
+                    _a.label = 1;
+                case 1:
+                    _a.trys.push([1, 4, , 7]);
+                    return [4 /*yield*/, s.generateKey({ name: 'Ed25519' }, false, ['sign', 'verify'])];
+                case 2:
+                    pair = _a.sent();
+                    return [4 /*yield*/, s.exportKey('jwk', pair.publicKey)];
+                case 3:
+                    jwk = _a.sent();
+                    return [2 /*return*/, { alg: 'Ed25519', privateKey: pair.privateKey, publicJwk: { kty: 'OKP', crv: 'Ed25519', x: String(jwk.x) } }];
+                case 4:
+                    _a.sent();
+                    return [4 /*yield*/, s.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign', 'verify'])];
+                case 5:
+                    pair = _a.sent();
+                    return [4 /*yield*/, s.exportKey('jwk', pair.publicKey)];
+                case 6:
+                    jwk = _a.sent();
+                    return [2 /*return*/, { alg: 'ES256', privateKey: pair.privateKey, publicJwk: { kty: 'EC', crv: 'P-256', x: String(jwk.x), y: String(jwk.y) } }];
+                case 7: return [2 /*return*/];
+            }
+        });
+    });
+}
+/** base64url signature (Ed25519, or P-256 raw r||s as WebCrypto returns it). */
+function signWithProofKey(key, message) {
+    return __awaiter$1(this, void 0, void 0, function () {
+        var data, algorithm, signature;
+        return __generator(this, function (_a) {
+            switch (_a.label) {
+                case 0:
+                    data = new TextEncoder().encode(message);
+                    algorithm = key.alg === 'Ed25519' ? { name: 'Ed25519' } : { name: 'ECDSA', hash: 'SHA-256' };
+                    return [4 /*yield*/, subtle().sign(algorithm, key.privateKey, data)];
+                case 1:
+                    signature = _a.sent();
+                    return [2 /*return*/, base64UrlEncode(new Uint8Array(signature))];
+            }
+        });
+    });
+}
+function verifyWithJwk(jwk, message, signature) {
+    return __awaiter$1(this, void 0, void 0, function () {
+        var s, key, key;
+        return __generator(this, function (_a) {
+            switch (_a.label) {
+                case 0:
+                    s = subtle();
+                    if (!(jwk.kty === 'OKP' && jwk.crv === 'Ed25519')) return [3 /*break*/, 2];
+                    return [4 /*yield*/, s.importKey('jwk', { kty: 'OKP', crv: 'Ed25519', x: jwk.x }, { name: 'Ed25519' }, false, ['verify'])];
+                case 1:
+                    key = _a.sent();
+                    return [2 /*return*/, s.verify({ name: 'Ed25519' }, key, signature, message)];
+                case 2:
+                    if (!(jwk.kty === 'EC' && jwk.crv === 'P-256')) return [3 /*break*/, 4];
+                    return [4 /*yield*/, s.importKey('jwk', { kty: 'EC', crv: 'P-256', x: jwk.x, y: jwk.y }, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify'])];
+                case 3:
+                    key = _a.sent();
+                    return [2 /*return*/, s.verify({ name: 'ECDSA', hash: 'SHA-256' }, key, signature, message)];
+                case 4: return [2 /*return*/, false];
+            }
+        });
+    });
+}
+function defaultStorage() {
+    try {
+        var storage = globalThis.localStorage;
+        return storage && typeof storage.getItem === 'function' ? storage : null;
+    }
+    catch (e) {
+        return null;
+    }
+}
+var MultiplayerPlayerSession = /** @class */ (function () {
+    function MultiplayerPlayerSession(ctx, options) {
+        this.ctx = ctx;
+        this.options = options;
+        this.playerId = null;
+        this.kind = null;
+        this.expiresAt = null;
+        this.key = null;
+        this.timer = null;
+        this.stopped = false;
+    }
+    Object.defineProperty(MultiplayerPlayerSession.prototype, "token", {
+        get: function () {
+            return this.ctx.getToken();
+        },
+        enumerable: false,
+        configurable: true
+    });
+    MultiplayerPlayerSession.prototype.storageKey = function () {
+        return "glitch_mp_guest_secret:".concat(this.options.title_id, ":").concat(this.options.install_id);
+    };
+    MultiplayerPlayerSession.prototype.storage = function () {
+        return this.options.storage === undefined ? defaultStorage() : this.options.storage;
+    };
+    /** Issues a PST (guest or account), installs it, and schedules refresh. */
+    MultiplayerPlayerSession.prototype.start = function () {
+        return __awaiter$1(this, void 0, void 0, function () {
+            var _a, base, result, storage, secret;
+            return __generator(this, function (_b) {
+                switch (_b.label) {
+                    case 0:
+                        this.stopped = false;
+                        _a = this;
+                        return [4 /*yield*/, generateProofKey()];
+                    case 1:
+                        _a.key = _b.sent();
+                        base = "/titles/".concat(this.options.title_id, "/multiplayer/identity");
+                        if (!this.options.user_token) return [3 /*break*/, 3];
+                        return [4 /*yield*/, mpCall({ getToken: function () { return null; }, setToken: function () { return undefined; } }, 'POST', "".concat(base, "/account"), {
+                                authToken: this.options.user_token,
+                                body: { public_jwk: this.key.publicJwk },
+                            })];
+                    case 2:
+                        result = _b.sent();
+                        return [3 /*break*/, 5];
+                    case 3:
+                        if (!this.options.install_id) {
+                            throw new Error('createPlayerSession needs install_id (guest) or user_token (account).');
+                        }
+                        storage = this.storage();
+                        secret = storage ? storage.getItem(this.storageKey()) : null;
+                        return [4 /*yield*/, mpCall({ getToken: function () { return null; }, setToken: function () { return undefined; } }, 'POST', "".concat(base, "/guest"), {
+                                body: __assign(__assign({ install_id: this.options.install_id, public_jwk: this.key.publicJwk }, (secret ? { guest_secret: secret } : {})), (this.options.display_name ? { display_name: this.options.display_name } : {})),
+                            })];
+                    case 4:
+                        result = _b.sent();
+                        if (storage && result.body && result.body.data && result.body.data.guest_secret) {
+                            storage.setItem(this.storageKey(), result.body.data.guest_secret);
+                        }
+                        _b.label = 5;
+                    case 5:
+                        this.install(result.body.data);
+                        return [2 /*return*/, this];
+                }
+            });
+        });
+    };
+    /** Refreshes the PST with a proof signed by this session's key. */
+    MultiplayerPlayerSession.prototype.refresh = function () {
+        return __awaiter$1(this, void 0, void 0, function () {
+            var token, jti, proof, result, error_1;
+            return __generator(this, function (_a) {
+                switch (_a.label) {
+                    case 0:
+                        token = this.ctx.getToken();
+                        if (!(!token || !this.key)) return [3 /*break*/, 2];
+                        return [4 /*yield*/, this.start()];
+                    case 1:
+                        _a.sent();
+                        return [2 /*return*/];
+                    case 2:
+                        jti = decodeJwtPayload(token).jti;
+                        return [4 /*yield*/, signWithProofKey(this.key, REFRESH_PROOF_PREFIX + jti)];
+                    case 3:
+                        proof = _a.sent();
+                        _a.label = 4;
+                    case 4:
+                        _a.trys.push([4, 6, , 9]);
+                        return [4 /*yield*/, mpCall(this.ctx, 'POST', "/titles/".concat(this.options.title_id, "/multiplayer/identity/refresh"), { body: { proof: proof } })];
+                    case 5:
+                        result = _a.sent();
+                        this.install(result.body.data);
+                        return [3 /*break*/, 9];
+                    case 6:
+                        error_1 = _a.sent();
+                        if (!(error_1 instanceof MultiplayerApiError && error_1.status === 401)) return [3 /*break*/, 8];
+                        return [4 /*yield*/, this.start()];
+                    case 7:
+                        _a.sent();
+                        return [2 /*return*/];
+                    case 8: throw error_1;
+                    case 9: return [2 /*return*/];
+                }
+            });
+        });
+    };
+    /** Answers a peer's nonce challenge: send both values to the peer. */
+    MultiplayerPlayerSession.prototype.proveIdentity = function (nonce) {
+        return __awaiter$1(this, void 0, void 0, function () {
+            var token;
+            var _a;
+            return __generator(this, function (_b) {
+                switch (_b.label) {
+                    case 0:
+                        token = this.ctx.getToken();
+                        if (!token || !this.key) {
+                            throw new Error('Player session not started.');
+                        }
+                        _a = { player_token: token };
+                        return [4 /*yield*/, signWithProofKey(this.key, "".concat(PEER_PROOF_PREFIX).concat(this.options.title_id, ":").concat(nonce))];
+                    case 1: return [2 /*return*/, (_a.proof = _b.sent(), _a)];
+                }
+            });
+        });
+    };
+    MultiplayerPlayerSession.prototype.stop = function () {
+        this.stopped = true;
+        if (this.timer) {
+            clearTimeout(this.timer);
+            this.timer = null;
+        }
+        this.ctx.setToken(null);
+    };
+    MultiplayerPlayerSession.prototype.install = function (data) {
+        var _this = this;
+        this.ctx.setToken(data.player_token);
+        this.playerId = data.player_id;
+        this.kind = data.kind;
+        this.expiresAt = data.expires_at;
+        if (this.options.onToken) {
+            this.options.onToken({ player_id: data.player_id, expires_at: data.expires_at, kind: data.kind });
+        }
+        if (this.timer) {
+            clearTimeout(this.timer);
+        }
+        if (this.stopped) {
+            return;
+        }
+        var refreshAt = Date.parse(data.refresh_before || data.expires_at);
+        var delay = Math.max(5000, (isNaN(refreshAt) ? Date.now() + 600000 : refreshAt) - Date.now());
+        this.timer = setTimeout(function () {
+            _this.refresh().catch(function (error) { return _this.options.onError && _this.options.onError(error); });
+        }, delay);
+    };
+    return MultiplayerPlayerSession;
+}());
+// ----- peer verification ---------------------------------------------------
+var jwksCache = {};
+/**
+ * Verifies another player's PST and nonce proof. By default asks Glitch
+ * (/identity/verify), which also checks bans. offline=true verifies locally
+ * against the JWKS (no ban check; needs WebCrypto Ed25519).
+ */
+function verifyPeerIdentity(ctx, args) {
+    return __awaiter$1(this, void 0, void 0, function () {
+        var result, fail, parts, header, claims, keys, jwk, signed, now, proofChecked, message;
+        var _this = this;
+        return __generator(this, function (_a) {
+            switch (_a.label) {
+                case 0:
+                    if (!!args.offline) return [3 /*break*/, 2];
+                    return [4 /*yield*/, mpCall(ctx, 'POST', "/titles/".concat(args.title_id, "/multiplayer/identity/verify"), {
+                            body: __assign({ player_token: args.player_token, nonce: args.nonce }, (args.proof ? { proof: args.proof } : {})),
+                        })];
+                case 1:
+                    result = _a.sent();
+                    return [2 /*return*/, __assign(__assign({}, result.body.data), { ban_checked: true })];
+                case 2:
+                    fail = function (reason) { return ({ valid: false, reason: reason, player_id: null, proof_checked: false, ban_checked: false }); };
+                    parts = args.player_token.split('.');
+                    if (parts.length !== 3) {
+                        return [2 /*return*/, fail('malformed')];
+                    }
+                    try {
+                        header = JSON.parse(new TextDecoder().decode(base64UrlDecode(parts[0])));
+                        claims = JSON.parse(new TextDecoder().decode(base64UrlDecode(parts[1])));
+                    }
+                    catch (e) {
+                        return [2 /*return*/, fail('malformed')];
+                    }
+                    if (header.alg !== 'EdDSA') {
+                        return [2 /*return*/, fail('unsupported_algorithm')];
+                    }
+                    keys = function (force) { return __awaiter$1(_this, void 0, void 0, function () {
+                        var cached, result;
+                        return __generator(this, function (_a) {
+                            switch (_a.label) {
+                                case 0:
+                                    cached = jwksCache[args.title_id];
+                                    if (!force && cached && Date.now() - cached.at < 300000) {
+                                        return [2 /*return*/, cached.keys];
+                                    }
+                                    return [4 /*yield*/, mpCall(ctx, 'GET', "/titles/".concat(args.title_id, "/multiplayer/.well-known/jwks.json"))];
+                                case 1:
+                                    result = _a.sent();
+                                    jwksCache[args.title_id] = { at: Date.now(), keys: (result.body && result.body.keys) || [] };
+                                    return [2 /*return*/, jwksCache[args.title_id].keys];
+                            }
+                        });
+                    }); };
+                    return [4 /*yield*/, keys(false)];
+                case 3:
+                    jwk = (_a.sent()).find(function (key) { return key.kid === header.kid; });
+                    if (!!jwk) return [3 /*break*/, 5];
+                    return [4 /*yield*/, keys(true)];
+                case 4:
+                    jwk = (_a.sent()).find(function (key) { return key.kid === header.kid; });
+                    _a.label = 5;
+                case 5:
+                    if (!jwk) {
+                        return [2 /*return*/, fail('unknown_key')];
+                    }
+                    signed = new TextEncoder().encode("".concat(parts[0], ".").concat(parts[1]));
+                    return [4 /*yield*/, verifyWithJwk(jwk, signed, base64UrlDecode(parts[2]))];
+                case 6:
+                    if (!(_a.sent())) {
+                        return [2 /*return*/, fail('bad_signature')];
+                    }
+                    now = Math.floor(Date.now() / 1000);
+                    if (claims.aud !== args.title_id) {
+                        return [2 /*return*/, fail('wrong_audience')];
+                    }
+                    if (typeof claims.exp !== 'number' || claims.exp + 60 < now) {
+                        return [2 /*return*/, fail('expired')];
+                    }
+                    if (typeof claims.nbf === 'number' && claims.nbf - 60 > now) {
+                        return [2 /*return*/, fail('not_yet_valid')];
+                    }
+                    if (!claims.sub || !claims.cnf || !claims.cnf.jwk) {
+                        return [2 /*return*/, fail('missing_claims')];
+                    }
+                    proofChecked = false;
+                    if (!args.proof) return [3 /*break*/, 8];
+                    message = new TextEncoder().encode("".concat(PEER_PROOF_PREFIX).concat(args.title_id, ":").concat(args.nonce));
+                    return [4 /*yield*/, verifyWithJwk(claims.cnf.jwk, message, base64UrlDecode(args.proof))];
+                case 7:
+                    if (!(_a.sent())) {
+                        return [2 /*return*/, __assign(__assign({}, fail('invalid_proof')), { player_id: claims.sub })];
+                    }
+                    proofChecked = true;
+                    _a.label = 8;
+                case 8: return [2 /*return*/, {
+                        valid: true,
+                        reason: null,
+                        player_id: claims.sub,
+                        kind: claims.kind || null,
+                        name: claims.name || null,
+                        proof_checked: proofChecked,
+                        ban_checked: false,
+                        expires_at: new Date(claims.exp * 1000).toISOString(),
+                    }];
+            }
+        });
+    });
+}
+function connectLobbyEvents(ctx, options) {
+    var _this = this;
+    var mode = 'polling';
+    var lastSequence = options.after_sequence || 0;
+    var etag = null;
+    var socket = null;
+    var pollTimer = null;
+    var reconnectTimer = null;
+    var renewTimer = null;
+    var idle = 0;
+    var reconnectAttempt = 0;
+    var baseInterval = options.poll_interval_ms || 1000;
+    var maxInterval = options.max_poll_interval_ms || 5000;
+    var seenDirect = [];
+    var catchingUp = null;
+    var path = "/titles/".concat(options.title_id, "/multiplayer/lobbies/").concat(options.lobby_id);
+    var report = function (error) { return options.onError && options.onError(error); };
+    // mode can change while a request is in flight; read it through a function
+    // so TypeScript does not narrow it across awaits.
+    var isClosed = function () { return mode === 'closed'; };
+    var setMode = function (next) {
+        if (mode !== next) {
+            mode = next;
+            if (next !== 'closed' && options.onModeChange) {
+                options.onModeChange(next);
+            }
+        }
+    };
+    var deliver = function (event) {
+        if (typeof event.sequence === 'number' && event.lobby_id) {
+            if (event.sequence <= lastSequence) {
+                return;
+            }
+            lastSequence = event.sequence;
+        }
+        else {
+            if (seenDirect.indexOf(event.event_id) !== -1) {
+                return;
+            }
+            seenDirect.push(event.event_id);
+            if (seenDirect.length > 200) {
+                seenDirect.shift();
+            }
+        }
+        try {
+            options.onEvent(event);
+        }
+        catch (error) {
+            report(error);
+        }
+    };
+    var fetchEvents = function () { return __awaiter$1(_this, void 0, void 0, function () {
+        var result, events;
+        return __generator(this, function (_a) {
+            switch (_a.label) {
+                case 0: return [4 /*yield*/, mpCall(ctx, 'GET', "".concat(path, "/events?after_sequence=").concat(lastSequence, "&limit=200"), {
+                        headers: etag ? { 'If-None-Match': etag } : {},
+                        allowNotModified: true,
+                    })];
+                case 1:
+                    result = _a.sent();
+                    if (result.etag) {
+                        etag = result.etag;
+                    }
+                    if (result.status === 304 || !result.body) {
+                        return [2 /*return*/, false];
+                    }
+                    events = result.body.data || [];
+                    events.sort(function (a, b) { return (a.sequence || 0) - (b.sequence || 0); }).forEach(deliver);
+                    return [2 /*return*/, events.length > 0];
+            }
+        });
+    }); };
+    var catchUp = function () {
+        if (!catchingUp) {
+            catchingUp = (function () { return __awaiter$1(_this, void 0, void 0, function () {
+                var i;
+                return __generator(this, function (_a) {
+                    switch (_a.label) {
+                        case 0:
+                            _a.trys.push([0, , 5, 6]);
+                            i = 0;
+                            _a.label = 1;
+                        case 1:
+                            if (!(i < 20 && mode !== 'closed')) return [3 /*break*/, 4];
+                            return [4 /*yield*/, fetchEvents()];
+                        case 2:
+                            if (!(_a.sent())) {
+                                return [3 /*break*/, 4];
+                            }
+                            _a.label = 3;
+                        case 3:
+                            i++;
+                            return [3 /*break*/, 1];
+                        case 4: return [3 /*break*/, 6];
+                        case 5:
+                            catchingUp = null;
+                            return [7 /*endfinally*/];
+                        case 6: return [2 /*return*/];
+                    }
+                });
+            }); })();
+        }
+        return catchingUp;
+    };
+    var schedulePoll = function (delay) {
+        if (pollTimer) {
+            clearTimeout(pollTimer);
+        }
+        pollTimer = setTimeout(poll, delay);
+    };
+    var poll = function () { return __awaiter$1(_this, void 0, void 0, function () {
+        var changed, error_2, wait;
+        return __generator(this, function (_a) {
+            switch (_a.label) {
+                case 0:
+                    pollTimer = null;
+                    if (mode !== 'polling') {
+                        return [2 /*return*/];
+                    }
+                    _a.label = 1;
+                case 1:
+                    _a.trys.push([1, 3, , 4]);
+                    return [4 /*yield*/, fetchEvents()];
+                case 2:
+                    changed = _a.sent();
+                    if (mode !== 'polling') {
+                        return [2 /*return*/];
+                    }
+                    idle = changed ? 0 : idle + 1;
+                    schedulePoll(idle > 3 ? Math.min(maxInterval, baseInterval * Math.pow(2, idle - 3)) : baseInterval);
+                    return [3 /*break*/, 4];
+                case 3:
+                    error_2 = _a.sent();
+                    if (mode !== 'polling') {
+                        return [2 /*return*/];
+                    }
+                    report(error_2);
+                    if (error_2 instanceof MultiplayerApiError && (error_2.status === 403 || error_2.status === 404)) {
+                        close();
+                        return [2 /*return*/];
+                    }
+                    wait = error_2 instanceof MultiplayerApiError && error_2.retry_after ? error_2.retry_after * 1000 : maxInterval;
+                    schedulePoll(wait + Math.floor(Math.random() * 500));
+                    return [3 /*break*/, 4];
+                case 4: return [2 /*return*/];
+            }
+        });
+    }); };
+    var startPolling = function () {
+        setMode('polling');
+        if (!pollTimer) {
+            schedulePoll(0);
+        }
+    };
+    var scheduleReconnect = function () {
+        if (mode === 'closed' || reconnectTimer) {
+            return;
+        }
+        var delay = Math.min(30000, 1000 * Math.pow(2, reconnectAttempt++)) + Math.floor(Math.random() * 500);
+        reconnectTimer = setTimeout(function () {
+            reconnectTimer = null;
+            openRealtime().catch(report);
+        }, delay);
+    };
+    var openRealtime = function () { return __awaiter$1(_this, void 0, void 0, function () {
+        var WS, negotiated, result, error_3, ws;
+        return __generator(this, function (_a) {
+            switch (_a.label) {
+                case 0:
+                    WS = options.WebSocketImpl || globalThis.WebSocket;
+                    if (options.realtime === false || !WS || mode === 'closed') {
+                        startPolling();
+                        return [2 /*return*/];
+                    }
+                    _a.label = 1;
+                case 1:
+                    _a.trys.push([1, 3, , 4]);
+                    return [4 /*yield*/, mpCall(ctx, 'POST', "/titles/".concat(options.title_id, "/multiplayer/realtime/negotiate"), {
+                            body: { scopes: [{ type: 'lobby', id: options.lobby_id }] },
+                        })];
+                case 2:
+                    result = _a.sent();
+                    negotiated = result.body.data;
+                    return [3 /*break*/, 4];
+                case 3:
+                    error_3 = _a.sent();
+                    if (isClosed()) {
+                        return [2 /*return*/];
+                    }
+                    report(error_3);
+                    startPolling();
+                    if (!(error_3 instanceof MultiplayerApiError && error_3.status === 403)) {
+                        scheduleReconnect();
+                    }
+                    return [2 /*return*/];
+                case 4:
+                    if (isClosed()) {
+                        return [2 /*return*/];
+                    }
+                    if (negotiated.fallback && negotiated.fallback.suggested_interval_ms && !options.poll_interval_ms) {
+                        baseInterval = negotiated.fallback.suggested_interval_ms;
+                    }
+                    if (!negotiated.configured || !negotiated.url) {
+                        startPolling();
+                        return [2 /*return*/];
+                    }
+                    ws = new WS(negotiated.url, negotiated.subprotocol || 'json.webpubsub.azure.v1');
+                    socket = ws;
+                    ws.onopen = function () {
+                        if (socket !== ws) {
+                            return;
+                        }
+                        reconnectAttempt = 0;
+                        setMode('realtime');
+                        if (pollTimer) {
+                            clearTimeout(pollTimer);
+                            pollTimer = null;
+                        }
+                        catchUp().catch(report);
+                        var expires = Date.parse(negotiated.expires_at || '');
+                        if (!isNaN(expires)) {
+                            if (renewTimer) {
+                                clearTimeout(renewTimer);
+                            }
+                            renewTimer = setTimeout(function () {
+                                renewTimer = null;
+                                var old = socket;
+                                socket = null;
+                                try {
+                                    old && old.close();
+                                }
+                                catch (e) { /* ignore */ }
+                                openRealtime().catch(report);
+                            }, Math.max(5000, expires - Date.now() - 60000));
+                        }
+                    };
+                    ws.onmessage = function (message) {
+                        var frame;
+                        try {
+                            frame = typeof message.data === 'string' ? JSON.parse(message.data) : message.data;
+                        }
+                        catch (e) {
+                            return;
+                        }
+                        if (!frame || frame.type !== 'message' || frame.data === undefined) {
+                            return;
+                        }
+                        var event = frame.data;
+                        if (typeof event === 'string') {
+                            try {
+                                event = JSON.parse(event);
+                            }
+                            catch (e) {
+                                return;
+                            }
+                        }
+                        if (event && typeof event.sequence === 'number' && event.lobby_id && event.sequence > lastSequence + 1) {
+                            // Gap: fetch what we missed; the pushed event is included.
+                            catchUp().catch(report);
+                            return;
+                        }
+                        deliver(event);
+                    };
+                    ws.onclose = function () {
+                        if (socket !== ws) {
+                            return;
+                        }
+                        socket = null;
+                        if (mode === 'closed') {
+                            return;
+                        }
+                        startPolling();
+                        scheduleReconnect();
+                    };
+                    ws.onerror = function () {
+                        // onclose follows.
+                    };
+                    return [2 /*return*/];
+            }
+        });
+    }); };
+    var close = function () {
+        setMode('closed');
+        [pollTimer, reconnectTimer, renewTimer].forEach(function (t) { return t && clearTimeout(t); });
+        pollTimer = reconnectTimer = renewTimer = null;
+        if (socket) {
+            var old = socket;
+            socket = null;
+            try {
+                old.close();
+            }
+            catch (e) { /* ignore */ }
+        }
+    };
+    var stream = {
+        get mode() { return mode; },
+        get lastSequence() { return lastSequence; },
+        close: close,
+    };
+    return openRealtime().then(function () { return stream; }, function (error) {
+        report(error);
+        startPolling();
+        return stream;
+    });
+}
+function startLobbyHeartbeat(ctx, options) {
+    var _this = this;
+    var asHost = !!options.asHost;
+    var hostEpoch = options.hostEpoch;
+    var timer = null;
+    var stopped = false;
+    var schedule = function (ms) {
+        if (!stopped) {
+            timer = setTimeout(function () { beat().catch(function () { return undefined; }); }, ms);
+        }
+    };
+    var beat = function () { return __awaiter$1(_this, void 0, void 0, function () {
+        var result, status_1, error_4;
+        return __generator(this, function (_a) {
+            switch (_a.label) {
+                case 0:
+                    if (timer) {
+                        clearTimeout(timer);
+                        timer = null;
+                    }
+                    _a.label = 1;
+                case 1:
+                    _a.trys.push([1, 3, , 4]);
+                    return [4 /*yield*/, mpCall(ctx, 'POST', "/titles/".concat(options.title_id, "/multiplayer/lobbies/").concat(options.lobby_id, "/heartbeat"), {
+                            body: __assign({ as_host: asHost }, (asHost && typeof hostEpoch === 'number' ? { host_epoch: hostEpoch } : {})),
+                        })];
+                case 2:
+                    result = _a.sent();
+                    status_1 = result.body.data;
+                    if (stopped) {
+                        return [2 /*return*/, status_1];
+                    }
+                    if (status_1.step_down) {
+                        asHost = false;
+                        options.onStepDown && options.onStepDown(status_1);
+                    }
+                    else if (status_1.you_are_host) {
+                        hostEpoch = status_1.host_epoch;
+                    }
+                    options.onStatus && options.onStatus(status_1);
+                    if (status_1.state !== 'closed') {
+                        schedule(status_1.next_heartbeat_ms || 3000);
+                    }
+                    return [2 /*return*/, status_1];
+                case 3:
+                    error_4 = _a.sent();
+                    options.onError && options.onError(error_4);
+                    if (error_4 instanceof MultiplayerApiError && (error_4.status === 403 || error_4.status === 404)) {
+                        stopped = true;
+                        throw error_4;
+                    }
+                    schedule(error_4 instanceof MultiplayerApiError && error_4.retry_after ? error_4.retry_after * 1000 : 3000);
+                    throw error_4;
+                case 4: return [2 /*return*/];
+            }
+        });
+    }); };
+    schedule(0);
+    return {
+        stop: function () {
+            stopped = true;
+            if (timer) {
+                clearTimeout(timer);
+                timer = null;
+            }
+        },
+        setHost: function (nextAsHost, nextEpoch) {
+            asHost = nextAsHost;
+            if (typeof nextEpoch === 'number') {
+                hostEpoch = nextEpoch;
+            }
+        },
+        beat: beat,
+    };
+}
+function fetchIceServers(ctx, title_id, lobby_id) {
+    return __awaiter$1(this, void 0, void 0, function () {
+        var result;
+        return __generator(this, function (_a) {
+            switch (_a.label) {
+                case 0: return [4 /*yield*/, mpCall(ctx, 'POST', "/titles/".concat(title_id, "/multiplayer/ice-servers"), { body: lobby_id ? { lobby_id: lobby_id } : {} })];
+                case 1:
+                    result = _a.sent();
+                    return [2 /*return*/, result.body.data];
+            }
+        });
+    });
+}
+function createPeerConnection(ctx, options) {
+    return __awaiter$1(this, void 0, void 0, function () {
+        var PC, ice, pc, timer, closed, reported, scheduleRefresh, refreshIce, failReason, previous, connectivityReport;
+        var _this = this;
+        return __generator(this, function (_a) {
+            switch (_a.label) {
+                case 0:
+                    PC = options.RTCPeerConnectionImpl || globalThis.RTCPeerConnection;
+                    if (!PC) {
+                        throw new Error('RTCPeerConnection is not available in this runtime.');
+                    }
+                    return [4 /*yield*/, fetchIceServers(ctx, options.title_id, options.lobby_id)];
+                case 1:
+                    ice = _a.sent();
+                    pc = new PC(__assign(__assign({}, (options.rtcConfig || {})), { iceServers: ice.ice_servers, iceTransportPolicy: ice.ice_transport_policy }));
+                    timer = null;
+                    closed = false;
+                    reported = false;
+                    scheduleRefresh = function () {
+                        if (closed) {
+                            return;
+                        }
+                        var at = Date.parse(ice.refresh_at || ice.expires_at);
+                        var delay = Math.max(30000, (isNaN(at) ? Date.now() + 3600000 : at) - Date.now());
+                        timer = setTimeout(function () { refreshIce().catch(function (error) { return options.onError && options.onError(error); }); }, delay);
+                    };
+                    refreshIce = function () { return __awaiter$1(_this, void 0, void 0, function () {
+                        var current;
+                        return __generator(this, function (_a) {
+                            switch (_a.label) {
+                                case 0:
+                                    if (timer) {
+                                        clearTimeout(timer);
+                                        timer = null;
+                                    }
+                                    return [4 /*yield*/, fetchIceServers(ctx, options.title_id, options.lobby_id)];
+                                case 1:
+                                    ice = _a.sent();
+                                    if (closed) {
+                                        return [2 /*return*/];
+                                    }
+                                    current = typeof pc.getConfiguration === 'function' ? pc.getConfiguration() : {};
+                                    pc.setConfiguration(__assign(__assign({}, current), { iceServers: ice.ice_servers, iceTransportPolicy: ice.ice_transport_policy }));
+                                    if (typeof pc.restartIce === 'function' && pc.connectionState !== 'new') {
+                                        pc.restartIce();
+                                    }
+                                    options.onIceRefresh && options.onIceRefresh(ice);
+                                    scheduleRefresh();
+                                    return [2 /*return*/];
+                            }
+                        });
+                    }); };
+                    failReason = function () { return (ice.relay_available ? 'peer_unreachable' : 'relay_unavailable'); };
+                    previous = pc.onconnectionstatechange;
+                    pc.onconnectionstatechange = function (event) {
+                        if (typeof previous === 'function') {
+                            previous.call(pc, event);
+                        }
+                        if (pc.connectionState === 'failed' && !reported) {
+                            reported = true;
+                            options.onReason && options.onReason(failReason(), { relay_unavailable_reason: ice.relay_unavailable_reason });
+                        }
+                        else if (pc.connectionState === 'connected') {
+                            reported = false;
+                        }
+                    };
+                    connectivityReport = function () { return __awaiter$1(_this, void 0, void 0, function () {
+                        var base, stats, byId, transport, pair, local, remote, relayed, report;
+                        return __generator(this, function (_a) {
+                            switch (_a.label) {
+                                case 0:
+                                    base = __assign({ outcome: 'failed' }, (options.peer_player_id ? { peer_player_id: options.peer_player_id } : {}));
+                                    if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+                                        return [2 /*return*/, __assign(__assign({}, base), { reason: pc.connectionState === 'failed' ? failReason() : 'closed' })];
+                                    }
+                                    if (typeof pc.getStats !== 'function') {
+                                        return [2 /*return*/, __assign(__assign({}, base), { reason: 'timeout' })];
+                                    }
+                                    stats = [];
+                                    return [4 /*yield*/, pc.getStats()];
+                                case 1:
+                                    (_a.sent()).forEach(function (value) { return stats.push(value); });
+                                    byId = function (id) { return stats.find(function (s) { return s.id === id; }); };
+                                    transport = stats.find(function (s) { return s.type === 'transport' && s.selectedCandidatePairId; });
+                                    pair = (transport && byId(transport.selectedCandidatePairId))
+                                        || stats.find(function (s) { return s.type === 'candidate-pair' && s.state === 'succeeded' && (s.nominated || s.selected); });
+                                    if (!pair) {
+                                        return [2 /*return*/, __assign(__assign({}, base), { reason: 'timeout' })];
+                                    }
+                                    local = byId(pair.localCandidateId) || {};
+                                    remote = byId(pair.remoteCandidateId) || {};
+                                    relayed = local.candidateType === 'relay' || remote.candidateType === 'relay';
+                                    report = __assign(__assign({}, base), { outcome: relayed ? 'relay' : 'direct' });
+                                    if (local.candidateType)
+                                        report.local_candidate_type = local.candidateType;
+                                    if (remote.candidateType)
+                                        report.remote_candidate_type = remote.candidateType;
+                                    if (relayed && local.relayProtocol)
+                                        report.relay_protocol = local.relayProtocol;
+                                    if (typeof pair.currentRoundTripTime === 'number')
+                                        report.rtt_ms = Math.round(pair.currentRoundTripTime * 1000);
+                                    if (relayed)
+                                        report.relay_bytes = (pair.bytesSent || 0) + (pair.bytesReceived || 0);
+                                    return [2 /*return*/, report];
+                            }
+                        });
+                    }); };
+                    scheduleRefresh();
+                    return [2 /*return*/, {
+                            pc: pc,
+                            get ice() { return ice; },
+                            refreshIce: refreshIce,
+                            connectivityReport: connectivityReport,
+                            close: function () {
+                                closed = true;
+                                if (timer) {
+                                    clearTimeout(timer);
+                                    timer = null;
+                                }
+                                try {
+                                    pc.close();
+                                }
+                                catch (e) { /* ignore */ }
+                            },
+                        }];
+            }
+        });
+    });
+}
+
 var Multiplayer = /** @class */ (function () {
     function Multiplayer() {
     }
@@ -37981,7 +38985,7 @@ var Multiplayer = /** @class */ (function () {
      * });
      */
     Multiplayer.searchLobbies = function (title_id, params) {
-        return Requests.processRoute(MultiplayerRoute.routes.searchLobbies, undefined, { title_id: title_id }, params);
+        return Multiplayer.request(MultiplayerRoute.routes.searchLobbies, undefined, { title_id: title_id }, params);
     };
     /**
      * Create a lobby and insert the owner as the first joined member.
@@ -38004,7 +39008,7 @@ var Multiplayer = /** @class */ (function () {
      * });
      */
     Multiplayer.createLobby = function (title_id, data) {
-        return Requests.processRoute(MultiplayerRoute.routes.createLobby, data, { title_id: title_id });
+        return Multiplayer.request(MultiplayerRoute.routes.createLobby, data, { title_id: title_id });
     };
     /**
      * Retrieve a lobby with members and assigned server information when present.
@@ -38016,7 +39020,7 @@ var Multiplayer = /** @class */ (function () {
      * @param lobby_id Lobby UUID.
      */
     Multiplayer.showLobby = function (title_id, lobby_id) {
-        return Requests.processRoute(MultiplayerRoute.routes.showLobby, undefined, { title_id: title_id, lobby_id: lobby_id });
+        return Multiplayer.request(MultiplayerRoute.routes.showLobby, undefined, { title_id: title_id, lobby_id: lobby_id });
     };
     /**
      * Join a lobby or refresh an existing membership.
@@ -38037,7 +39041,7 @@ var Multiplayer = /** @class */ (function () {
      * });
      */
     Multiplayer.joinLobby = function (title_id, lobby_id, data) {
-        return Requests.processRoute(MultiplayerRoute.routes.joinLobby, data, { title_id: title_id, lobby_id: lobby_id });
+        return Multiplayer.request(MultiplayerRoute.routes.joinLobby, data, { title_id: title_id, lobby_id: lobby_id });
     };
     /**
      * Leave a lobby.
@@ -38051,7 +39055,7 @@ var Multiplayer = /** @class */ (function () {
      * @param data Optional player_id for title-token clients.
      */
     Multiplayer.leaveLobby = function (title_id, lobby_id, data) {
-        return Requests.processRoute(MultiplayerRoute.routes.leaveLobby, data, { title_id: title_id, lobby_id: lobby_id });
+        return Multiplayer.request(MultiplayerRoute.routes.leaveLobby, data, { title_id: title_id, lobby_id: lobby_id });
     };
     /**
      * Update lobby metadata, visibility, joinability, limits, or state.
@@ -38065,7 +39069,7 @@ var Multiplayer = /** @class */ (function () {
      * @param data Owner identity plus fields to update.
      */
     Multiplayer.updateLobby = function (title_id, lobby_id, data) {
-        return Requests.processRoute(MultiplayerRoute.routes.updateLobby, data, { title_id: title_id, lobby_id: lobby_id });
+        return Multiplayer.request(MultiplayerRoute.routes.updateLobby, data, { title_id: title_id, lobby_id: lobby_id });
     };
     /**
      * Assign a registered game server to a lobby.
@@ -38079,7 +39083,7 @@ var Multiplayer = /** @class */ (function () {
      * @param data Server UUID and optional lobby state/joinability updates.
      */
     Multiplayer.setLobbyServer = function (title_id, lobby_id, data) {
-        return Requests.processRoute(MultiplayerRoute.routes.setLobbyServer, data, { title_id: title_id, lobby_id: lobby_id });
+        return Multiplayer.request(MultiplayerRoute.routes.setLobbyServer, data, { title_id: title_id, lobby_id: lobby_id });
     };
     /**
      * List ordered low-bandwidth lobby messages.
@@ -38093,7 +39097,7 @@ var Multiplayer = /** @class */ (function () {
      * @param params Optional sequence cursor and limit.
      */
     Multiplayer.listLobbyMessages = function (title_id, lobby_id, params) {
-        return Requests.processRoute(MultiplayerRoute.routes.listLobbyMessages, undefined, { title_id: title_id, lobby_id: lobby_id }, params);
+        return Multiplayer.request(MultiplayerRoute.routes.listLobbyMessages, undefined, { title_id: title_id, lobby_id: lobby_id }, params);
     };
     /**
      * Send a low-bandwidth message to all lobby members.
@@ -38113,7 +39117,7 @@ var Multiplayer = /** @class */ (function () {
      * });
      */
     Multiplayer.sendLobbyMessage = function (title_id, lobby_id, data) {
-        return Requests.processRoute(MultiplayerRoute.routes.sendLobbyMessage, data, { title_id: title_id, lobby_id: lobby_id });
+        return Multiplayer.request(MultiplayerRoute.routes.sendLobbyMessage, data, { title_id: title_id, lobby_id: lobby_id });
     };
     /**
      * List active/non-expired voice rooms for a title.
@@ -38127,7 +39131,7 @@ var Multiplayer = /** @class */ (function () {
      * @param params Optional room filters such as lobby_id, server_id, provider, topology, state, region, and limit.
      */
     Multiplayer.listVoiceRooms = function (title_id, params) {
-        return Requests.processRoute(MultiplayerRoute.routes.listVoiceRooms, undefined, { title_id: title_id }, params);
+        return Multiplayer.request(MultiplayerRoute.routes.listVoiceRooms, undefined, { title_id: title_id }, params);
     };
     /**
      * Create a voice room and join the creator as the first participant.
@@ -38157,7 +39161,7 @@ var Multiplayer = /** @class */ (function () {
      * });
      */
     Multiplayer.createVoiceRoom = function (title_id, data) {
-        return Requests.processRoute(MultiplayerRoute.routes.createVoiceRoom, data, { title_id: title_id });
+        return Multiplayer.request(MultiplayerRoute.routes.createVoiceRoom, data, { title_id: title_id });
     };
     /**
      * Retrieve a voice room with participant media states.
@@ -38170,7 +39174,7 @@ var Multiplayer = /** @class */ (function () {
      * @param voice_room_id Voice room UUID.
      */
     Multiplayer.showVoiceRoom = function (title_id, voice_room_id) {
-        return Requests.processRoute(MultiplayerRoute.routes.showVoiceRoom, undefined, { title_id: title_id, voice_room_id: voice_room_id });
+        return Multiplayer.request(MultiplayerRoute.routes.showVoiceRoom, undefined, { title_id: title_id, voice_room_id: voice_room_id });
     };
     /**
      * Update owner-controlled voice room state.
@@ -38185,7 +39189,7 @@ var Multiplayer = /** @class */ (function () {
      * @param data Owner player identity and room fields to update.
      */
     Multiplayer.updateVoiceRoom = function (title_id, voice_room_id, data) {
-        return Requests.processRoute(MultiplayerRoute.routes.updateVoiceRoom, data, { title_id: title_id, voice_room_id: voice_room_id });
+        return Multiplayer.request(MultiplayerRoute.routes.updateVoiceRoom, data, { title_id: title_id, voice_room_id: voice_room_id });
     };
     /**
      * Join a voice room and receive a participant-scoped token.
@@ -38200,7 +39204,7 @@ var Multiplayer = /** @class */ (function () {
      * @param data Player identity, display name, metadata, and token TTL.
      */
     Multiplayer.joinVoiceRoom = function (title_id, voice_room_id, data) {
-        return Requests.processRoute(MultiplayerRoute.routes.joinVoiceRoom, data, { title_id: title_id, voice_room_id: voice_room_id });
+        return Multiplayer.request(MultiplayerRoute.routes.joinVoiceRoom, data, { title_id: title_id, voice_room_id: voice_room_id });
     };
     /**
      * Heartbeat voice participant state.
@@ -38213,7 +39217,7 @@ var Multiplayer = /** @class */ (function () {
      * @param data Participant voice token and mutable media state.
      */
     Multiplayer.heartbeatVoice = function (data) {
-        return Requests.processRoute(MultiplayerRoute.routes.heartbeatVoice, data);
+        return Multiplayer.request(MultiplayerRoute.routes.heartbeatVoice, data);
     };
     /**
      * Leave the current voice room for a participant token.
@@ -38227,7 +39231,7 @@ var Multiplayer = /** @class */ (function () {
      * @param data Participant voice token.
      */
     Multiplayer.leaveVoice = function (data) {
-        return Requests.processRoute(MultiplayerRoute.routes.leaveVoice, data);
+        return Multiplayer.request(MultiplayerRoute.routes.leaveVoice, data);
     };
     /**
      * Send one ordered voice-room packet.
@@ -38248,7 +39252,7 @@ var Multiplayer = /** @class */ (function () {
      * });
      */
     Multiplayer.sendVoicePacket = function (data) {
-        return Requests.processRoute(MultiplayerRoute.routes.sendVoicePacket, data);
+        return Multiplayer.request(MultiplayerRoute.routes.sendVoicePacket, data);
     };
     /**
      * Poll ordered voice-room packets after a known sequence.
@@ -38261,7 +39265,7 @@ var Multiplayer = /** @class */ (function () {
      * @param data Participant token, optional sequence cursor, limit, and self-exclusion flag.
      */
     Multiplayer.pollVoicePackets = function (data) {
-        return Requests.processRoute(MultiplayerRoute.routes.pollVoicePackets, data);
+        return Multiplayer.request(MultiplayerRoute.routes.pollVoicePackets, data);
     };
     /**
      * Browse public, joinable multiplayer servers for a title.
@@ -38274,7 +39278,7 @@ var Multiplayer = /** @class */ (function () {
      * @param params Optional server browser filters.
      */
     Multiplayer.browseServers = function (title_id, params) {
-        return Requests.processRoute(MultiplayerRoute.routes.browseServers, undefined, { title_id: title_id }, params);
+        return Multiplayer.request(MultiplayerRoute.routes.browseServers, undefined, { title_id: title_id }, params);
     };
     /**
      * Register or refresh a multiplayer server and receive a one-time server token.
@@ -38301,7 +39305,7 @@ var Multiplayer = /** @class */ (function () {
      * });
      */
     Multiplayer.registerServer = function (title_id, data) {
-        return Requests.processRoute(MultiplayerRoute.routes.registerServer, data, { title_id: title_id });
+        return Multiplayer.request(MultiplayerRoute.routes.registerServer, data, { title_id: title_id });
     };
     /**
      * Heartbeat a multiplayer server with its dedicated `server_token`.
@@ -38316,7 +39320,7 @@ var Multiplayer = /** @class */ (function () {
      * @param data Server token and optional mutable server state.
      */
     Multiplayer.heartbeatServer = function (title_id, server_id, data) {
-        return Requests.processRoute(MultiplayerRoute.routes.heartbeatServer, data, { title_id: title_id, server_id: server_id });
+        return Multiplayer.request(MultiplayerRoute.routes.heartbeatServer, data, { title_id: title_id, server_id: server_id });
     };
     /**
      * Reserve a short-lived slot on a multiplayer server before connecting.
@@ -38331,7 +39335,7 @@ var Multiplayer = /** @class */ (function () {
      * @param data Optional player/lobby identity and reservation TTL.
      */
     Multiplayer.reserveServer = function (title_id, server_id, data) {
-        return Requests.processRoute(MultiplayerRoute.routes.reserveServer, data, { title_id: title_id, server_id: server_id });
+        return Multiplayer.request(MultiplayerRoute.routes.reserveServer, data, { title_id: title_id, server_id: server_id });
     };
     /**
      * Heartbeat an open multiplayer session reservation.
@@ -38344,7 +39348,7 @@ var Multiplayer = /** @class */ (function () {
      * @param data Reservation token and optional state/TTL.
      */
     Multiplayer.heartbeatSession = function (data) {
-        return Requests.processRoute(MultiplayerRoute.routes.heartbeatSession, data);
+        return Multiplayer.request(MultiplayerRoute.routes.heartbeatSession, data);
     };
     /**
      * Release an open multiplayer session reservation.
@@ -38357,7 +39361,7 @@ var Multiplayer = /** @class */ (function () {
      * @param data Reservation token returned by `reserveServer`.
      */
     Multiplayer.releaseSession = function (data) {
-        return Requests.processRoute(MultiplayerRoute.routes.releaseSession, data);
+        return Multiplayer.request(MultiplayerRoute.routes.releaseSession, data);
     };
     /**
      * Issue a short-lived multiplayer auth ticket for a player.
@@ -38371,7 +39375,7 @@ var Multiplayer = /** @class */ (function () {
      * @param data Player identity, optional remote identity, and TTL.
      */
     Multiplayer.issueAuthTicket = function (title_id, data) {
-        return Requests.processRoute(MultiplayerRoute.routes.issueAuthTicket, data, { title_id: title_id });
+        return Multiplayer.request(MultiplayerRoute.routes.issueAuthTicket, data, { title_id: title_id });
     };
     /**
      * Validate a multiplayer auth ticket from a trusted title/user context.
@@ -38385,7 +39389,7 @@ var Multiplayer = /** @class */ (function () {
      * @param data Ticket, optional remote identity check, and consume flag.
      */
     Multiplayer.validateAuthTicket = function (title_id, data) {
-        return Requests.processRoute(MultiplayerRoute.routes.validateAuthTicket, data, { title_id: title_id });
+        return Multiplayer.request(MultiplayerRoute.routes.validateAuthTicket, data, { title_id: title_id });
     };
     /**
      * Validate an auth ticket as a dedicated server.
@@ -38399,7 +39403,7 @@ var Multiplayer = /** @class */ (function () {
      * @param data Server token, player auth ticket, optional remote identity, and consume flag.
      */
     Multiplayer.validateAuthTicketForServer = function (title_id, server_id, data) {
-        return Requests.processRoute(MultiplayerRoute.routes.validateAuthTicketForServer, data, { title_id: title_id, server_id: server_id });
+        return Multiplayer.request(MultiplayerRoute.routes.validateAuthTicketForServer, data, { title_id: title_id, server_id: server_id });
     };
     /**
      * List a player's server favorites or history entries.
@@ -38411,7 +39415,7 @@ var Multiplayer = /** @class */ (function () {
      * @param params Optional player and favorite/history filter.
      */
     Multiplayer.listFavorites = function (title_id, params) {
-        return Requests.processRoute(MultiplayerRoute.routes.listFavorites, undefined, { title_id: title_id }, params);
+        return Multiplayer.request(MultiplayerRoute.routes.listFavorites, undefined, { title_id: title_id }, params);
     };
     /**
      * Add or update a favorite/history server entry for a player.
@@ -38424,7 +39428,7 @@ var Multiplayer = /** @class */ (function () {
      * @param data Favorite/history target and optional metadata.
      */
     Multiplayer.addFavorite = function (title_id, data) {
-        return Requests.processRoute(MultiplayerRoute.routes.addFavorite, data, { title_id: title_id });
+        return Multiplayer.request(MultiplayerRoute.routes.addFavorite, data, { title_id: title_id });
     };
     /**
      * Delete a player's favorite/history server entry.
@@ -38439,7 +39443,7 @@ var Multiplayer = /** @class */ (function () {
      * @param params Optional player_id for title-token clients.
      */
     Multiplayer.deleteFavorite = function (title_id, favorite_id, params) {
-        return Requests.processRoute(MultiplayerRoute.routes.deleteFavorite, undefined, { title_id: title_id, favorite_id: favorite_id }, params);
+        return Multiplayer.request(MultiplayerRoute.routes.deleteFavorite, undefined, { title_id: title_id, favorite_id: favorite_id }, params);
     };
     // -----------------------------------------------------------------------
     // MMO world layer
@@ -38453,7 +39457,7 @@ var Multiplayer = /** @class */ (function () {
      * Multiplayer.listRealms('title-uuid', { region: 'us-central', status: 'active' });
      */
     Multiplayer.listRealms = function (title_id, params) {
-        return Requests.processRoute(MultiplayerRoute.routes.listRealms, undefined, { title_id: title_id }, params);
+        return Multiplayer.request(MultiplayerRoute.routes.listRealms, undefined, { title_id: title_id }, params);
     };
     /**
      * Create a realm. Requires a title administrator JWT.
@@ -38464,7 +39468,7 @@ var Multiplayer = /** @class */ (function () {
      * Multiplayer.createRealm('title-uuid', { name: 'Aurora', region: 'us-central', population_cap: 5000, recommended: true });
      */
     Multiplayer.createRealm = function (title_id, data) {
-        return Requests.processRoute(MultiplayerRoute.routes.createRealm, data, { title_id: title_id });
+        return Multiplayer.request(MultiplayerRoute.routes.createRealm, data, { title_id: title_id });
     };
     /**
      * Retrieve a single realm.
@@ -38473,7 +39477,7 @@ var Multiplayer = /** @class */ (function () {
      * @param realm_id Realm UUID.
      */
     Multiplayer.showRealm = function (title_id, realm_id) {
-        return Requests.processRoute(MultiplayerRoute.routes.showRealm, undefined, { title_id: title_id, realm_id: realm_id });
+        return Multiplayer.request(MultiplayerRoute.routes.showRealm, undefined, { title_id: title_id, realm_id: realm_id });
     };
     /**
      * Update a realm (status, population cap, ruleset). Requires a title admin JWT.
@@ -38483,7 +39487,7 @@ var Multiplayer = /** @class */ (function () {
      * @param data Fields to update.
      */
     Multiplayer.updateRealm = function (title_id, realm_id, data) {
-        return Requests.processRoute(MultiplayerRoute.routes.updateRealm, data, { title_id: title_id, realm_id: realm_id });
+        return Multiplayer.request(MultiplayerRoute.routes.updateRealm, data, { title_id: title_id, realm_id: realm_id });
     };
     /**
      * List the zones defined for a realm.
@@ -38493,7 +39497,7 @@ var Multiplayer = /** @class */ (function () {
      * @param params Optional zone_type filter.
      */
     Multiplayer.listZones = function (title_id, realm_id, params) {
-        return Requests.processRoute(MultiplayerRoute.routes.listZones, undefined, { title_id: title_id, realm_id: realm_id }, params);
+        return Multiplayer.request(MultiplayerRoute.routes.listZones, undefined, { title_id: title_id, realm_id: realm_id }, params);
     };
     /**
      * Create a zone in a realm. Requires a title administrator JWT.
@@ -38511,7 +39515,7 @@ var Multiplayer = /** @class */ (function () {
      * });
      */
     Multiplayer.createZone = function (title_id, realm_id, data) {
-        return Requests.processRoute(MultiplayerRoute.routes.createZone, data, { title_id: title_id, realm_id: realm_id });
+        return Multiplayer.request(MultiplayerRoute.routes.createZone, data, { title_id: title_id, realm_id: realm_id });
     };
     /**
      * List the active/other instances (runtime copies) of a zone.
@@ -38521,7 +39525,7 @@ var Multiplayer = /** @class */ (function () {
      * @param params Optional state filter.
      */
     Multiplayer.listInstances = function (title_id, zone_id, params) {
-        return Requests.processRoute(MultiplayerRoute.routes.listInstances, undefined, { title_id: title_id, zone_id: zone_id }, params);
+        return Multiplayer.request(MultiplayerRoute.routes.listInstances, undefined, { title_id: title_id, zone_id: zone_id }, params);
     };
     /**
      * Retrieve a single instance.
@@ -38530,7 +39534,7 @@ var Multiplayer = /** @class */ (function () {
      * @param instance_id Instance UUID.
      */
     Multiplayer.showInstance = function (title_id, instance_id) {
-        return Requests.processRoute(MultiplayerRoute.routes.showInstance, undefined, { title_id: title_id, instance_id: instance_id });
+        return Multiplayer.request(MultiplayerRoute.routes.showInstance, undefined, { title_id: title_id, instance_id: instance_id });
     };
     /**
      * List players present in an instance. Pass grid_cell (and optional radius) to
@@ -38544,7 +39548,7 @@ var Multiplayer = /** @class */ (function () {
      * Multiplayer.listInstancePresence('title-uuid', 'instance-uuid', { grid_cell: '12:8', radius: 1 });
      */
     Multiplayer.listInstancePresence = function (title_id, instance_id, params) {
-        return Requests.processRoute(MultiplayerRoute.routes.listInstancePresence, undefined, { title_id: title_id, instance_id: instance_id }, params);
+        return Multiplayer.request(MultiplayerRoute.routes.listInstancePresence, undefined, { title_id: title_id, instance_id: instance_id }, params);
     };
     /**
      * Enter a zone. The backend places the player into an active instance with
@@ -38563,7 +39567,7 @@ var Multiplayer = /** @class */ (function () {
      * });
      */
     Multiplayer.enterZone = function (title_id, data) {
-        return Requests.processRoute(MultiplayerRoute.routes.enterZone, data, { title_id: title_id });
+        return Multiplayer.request(MultiplayerRoute.routes.enterZone, data, { title_id: title_id });
     };
     /**
      * Update presence (position, heading, rich status) and refresh the TTL. Call
@@ -38573,7 +39577,7 @@ var Multiplayer = /** @class */ (function () {
      * @param data New position/status for the player.
      */
     Multiplayer.updatePresence = function (title_id, data) {
-        return Requests.processRoute(MultiplayerRoute.routes.updatePresence, data, { title_id: title_id });
+        return Multiplayer.request(MultiplayerRoute.routes.updatePresence, data, { title_id: title_id });
     };
     /**
      * Leave the world. Frees the player's instance slot and realm population.
@@ -38582,7 +39586,7 @@ var Multiplayer = /** @class */ (function () {
      * @param data Optional player_id for title-token clients.
      */
     Multiplayer.leaveWorld = function (title_id, data) {
-        return Requests.processRoute(MultiplayerRoute.routes.leaveWorld, data, { title_id: title_id });
+        return Multiplayer.request(MultiplayerRoute.routes.leaveWorld, data, { title_id: title_id });
     };
     // -----------------------------------------------------------------------
     // Matchmaking
@@ -38598,7 +39602,7 @@ var Multiplayer = /** @class */ (function () {
      * Multiplayer.enqueueTicket('title-uuid', { player_id: 'steam:765...', queue: 'ranked_2v2', skill: 1840, region: 'us-central' });
      */
     Multiplayer.enqueueTicket = function (title_id, data) {
-        return Requests.processRoute(MultiplayerRoute.routes.enqueueTicket, data, { title_id: title_id });
+        return Multiplayer.request(MultiplayerRoute.routes.enqueueTicket, data, { title_id: title_id });
     };
     /**
      * Poll a matchmaking ticket. A queued ticket past its TTL is reported as
@@ -38608,7 +39612,7 @@ var Multiplayer = /** @class */ (function () {
      * @param ticket_id Ticket UUID.
      */
     Multiplayer.showTicket = function (title_id, ticket_id) {
-        return Requests.processRoute(MultiplayerRoute.routes.showTicket, undefined, { title_id: title_id, ticket_id: ticket_id });
+        return Multiplayer.request(MultiplayerRoute.routes.showTicket, undefined, { title_id: title_id, ticket_id: ticket_id });
     };
     /**
      * Cancel a queued matchmaking ticket.
@@ -38617,7 +39621,7 @@ var Multiplayer = /** @class */ (function () {
      * @param ticket_id Ticket UUID.
      */
     Multiplayer.cancelTicket = function (title_id, ticket_id) {
-        return Requests.processRoute(MultiplayerRoute.routes.cancelTicket, undefined, { title_id: title_id, ticket_id: ticket_id });
+        return Multiplayer.request(MultiplayerRoute.routes.cancelTicket, undefined, { title_id: title_id, ticket_id: ticket_id });
     };
     // -----------------------------------------------------------------------
     // Real-time negotiate + trust/moderation
@@ -38634,7 +39638,7 @@ var Multiplayer = /** @class */ (function () {
      * Multiplayer.negotiateRealtime('title-uuid', { player_id: 'steam:765...', scopes: [{ type: 'instance', id: 'instance-uuid' }] });
      */
     Multiplayer.negotiateRealtime = function (title_id, data) {
-        return Requests.processRoute(MultiplayerRoute.routes.negotiateRealtime, data, { title_id: title_id });
+        return Multiplayer.request(MultiplayerRoute.routes.negotiateRealtime, data, { title_id: title_id });
     };
     /**
      * List bans for a title. Requires a title administrator JWT.
@@ -38643,7 +39647,7 @@ var Multiplayer = /** @class */ (function () {
      * @param params Optional scope/player/source filters and active_only.
      */
     Multiplayer.listBans = function (title_id, params) {
-        return Requests.processRoute(MultiplayerRoute.routes.listBans, undefined, { title_id: title_id }, params);
+        return Multiplayer.request(MultiplayerRoute.routes.listBans, undefined, { title_id: title_id }, params);
     };
     /**
      * Ban a player at a scope (title/realm/lobby/server/voice). Requires a title
@@ -38655,7 +39659,7 @@ var Multiplayer = /** @class */ (function () {
      * Multiplayer.createBan('title-uuid', { player_id: 'steam:765...', scope: 'title', reason: 'Cheating: aimbot' });
      */
     Multiplayer.createBan = function (title_id, data) {
-        return Requests.processRoute(MultiplayerRoute.routes.createBan, data, { title_id: title_id });
+        return Multiplayer.request(MultiplayerRoute.routes.createBan, data, { title_id: title_id });
     };
     /**
      * Lift a ban. Requires a title administrator JWT.
@@ -38664,8 +39668,155 @@ var Multiplayer = /** @class */ (function () {
      * @param ban_id Ban UUID.
      */
     Multiplayer.deleteBan = function (title_id, ban_id) {
-        return Requests.processRoute(MultiplayerRoute.routes.deleteBan, undefined, { title_id: title_id, ban_id: ban_id });
+        return Multiplayer.request(MultiplayerRoute.routes.deleteBan, undefined, { title_id: title_id, ban_id: ban_id });
     };
+    /**
+     * Use this Player Session Token on every multiplayer call
+     * (sent as X-Glitch-Player-Token next to the title token). createPlayerSession
+     * sets and refreshes it for you.
+     */
+    Multiplayer.setPlayerToken = function (token) {
+        Multiplayer.playerToken = token;
+    };
+    Multiplayer.getPlayerToken = function () {
+        return Multiplayer.playerToken;
+    };
+    Multiplayer.clearPlayerToken = function () {
+        Multiplayer.playerToken = null;
+    };
+    Multiplayer.request = function (route, data, routeReplace, params) {
+        var _a;
+        if (!Multiplayer.playerToken) {
+            return Requests.processRoute(route, data, routeReplace, params);
+        }
+        return Requests.processRoute(route, data, routeReplace, params, { headers: (_a = {}, _a[PLAYER_TOKEN_HEADER] = Multiplayer.playerToken, _a) });
+    };
+    /**
+     * Get a verified identity and keep it fresh. Generates a non-extractable
+     * proof key (Ed25519, or P-256 where Ed25519 is unavailable), issues a guest
+     * PST bound to install_id (or an account PST with user_token), stores
+     * guest_secret (localStorage by default), sets the player token for all
+     * Multiplayer calls, and refreshes it before refresh_before.
+     *
+     * @example
+     * const session = await Multiplayer.createPlayerSession({ title_id, install_id });
+     * session.playerId; // "guest_..."
+     */
+    Multiplayer.createPlayerSession = function (options) {
+        return new MultiplayerPlayerSession(Multiplayer.runtime, options).start();
+    };
+    /**
+     * Verify another player's PST and their signature over your nonce before
+     * trusting their player_id. Default asks Glitch (also checks bans);
+     * offline: true verifies against the JWKS locally (no ban check).
+     */
+    Multiplayer.verifyPeerIdentity = function (args) {
+        return verifyPeerIdentity(Multiplayer.runtime, args);
+    };
+    /**
+     * Subscribe to a lobby's ordered events. Uses the realtime WebSocket when the
+     * game has it, otherwise (or when the socket drops) polls events with
+     * ETag/304 and after_sequence, and catches up after every reconnect. Each
+     * event is delivered once, in sequence order.
+     */
+    Multiplayer.connectLobbyEvents = function (options) {
+        return connectLobbyEvents(Multiplayer.runtime, options);
+    };
+    /**
+     * Heartbeat a lobby at the server's next_heartbeat_ms. Hosts pass asHost and
+     * hostEpoch; onStepDown fires when a newer host exists.
+     */
+    Multiplayer.startLobbyHeartbeat = function (options) {
+        return startLobbyHeartbeat(Multiplayer.runtime, options);
+    };
+    /**
+     * Create an RTCPeerConnection with this player's own STUN/TURN credentials.
+     * Refreshes them and calls restartIce() before they expire; onReason gets
+     * peer_unreachable or relay_unavailable when the connection fails.
+     */
+    Multiplayer.createPeerConnection = function (options) {
+        return createPeerConnection(Multiplayer.runtime, options);
+    };
+    /** Public keys for verifying PSTs offline (select by kid). */
+    Multiplayer.getPlayerJwks = function (title_id) {
+        return Multiplayer.request(MultiplayerRoute.routes.getPlayerJwks, undefined, { title_id: title_id });
+    };
+    /** Issue a guest PST bound to install_id (title token). Store the returned guest_secret. */
+    Multiplayer.issueGuestIdentity = function (title_id, data) {
+        return Multiplayer.request(MultiplayerRoute.routes.issueGuestIdentity, data, { title_id: title_id });
+    };
+    /** Issue an account PST; the configured auth token must be the player's Glitch user JWT. */
+    Multiplayer.issueAccountIdentity = function (title_id, data) {
+        return Multiplayer.request(MultiplayerRoute.routes.issueAccountIdentity, data, { title_id: title_id });
+    };
+    /** Hosted login: create a one-time claim code for return_origin (user JWT). */
+    Multiplayer.createIdentityHandoff = function (title_id, data) {
+        return Multiplayer.request(MultiplayerRoute.routes.createIdentityHandoff, data, { title_id: title_id });
+    };
+    /** Hosted login: exchange the claim code for an account PST (title token). */
+    Multiplayer.claimIdentityHandoff = function (title_id, data) {
+        return Multiplayer.request(MultiplayerRoute.routes.claimIdentityHandoff, data, { title_id: title_id });
+    };
+    /** Refresh the current PST; proof signs "glitch-pst-refresh:{jti}". */
+    Multiplayer.refreshPlayerToken = function (title_id, data) {
+        return Multiplayer.request(MultiplayerRoute.routes.refreshPlayerToken, data, { title_id: title_id });
+    };
+    /** Server-side check of a peer's PST, nonce proof and bans. */
+    Multiplayer.verifyPlayerToken = function (title_id, data) {
+        return Multiplayer.request(MultiplayerRoute.routes.verifyPlayerToken, data, { title_id: title_id });
+    };
+    /** STUN + per-player TURN credentials for RTCPeerConnection. */
+    Multiplayer.getIceServers = function (title_id, data) {
+        return Multiplayer.request(MultiplayerRoute.routes.getIceServers, data || {}, { title_id: title_id });
+    };
+    /** Lobby presence heartbeat; returns host_epoch and step_down. */
+    Multiplayer.heartbeatLobby = function (title_id, lobby_id, data) {
+        return Multiplayer.request(MultiplayerRoute.routes.heartbeatLobby, data || {}, { title_id: title_id, lobby_id: lobby_id });
+    };
+    /** Ordered lobby events after a sequence (polling fallback / catch-up). */
+    Multiplayer.listLobbyEvents = function (title_id, lobby_id, params) {
+        return Multiplayer.request(MultiplayerRoute.routes.listLobbyEvents, undefined, { title_id: title_id, lobby_id: lobby_id }, params);
+    };
+    /** Host-only snapshot upload, fenced by host_epoch. */
+    Multiplayer.uploadLobbySnapshot = function (title_id, lobby_id, data) {
+        return Multiplayer.request(MultiplayerRoute.routes.uploadLobbySnapshot, data, { title_id: title_id, lobby_id: lobby_id });
+    };
+    /** Latest snapshot (members only); payload is base64. */
+    Multiplayer.getLatestLobbySnapshot = function (title_id, lobby_id) {
+        return Multiplayer.request(MultiplayerRoute.routes.getLatestLobbySnapshot, undefined, { title_id: title_id, lobby_id: lobby_id });
+    };
+    /** Report direct/relay/failed outcomes; feeds host election and health. */
+    Multiplayer.reportConnectivity = function (title_id, lobby_id, data) {
+        return Multiplayer.request(MultiplayerRoute.routes.reportConnectivity, data, { title_id: title_id, lobby_id: lobby_id });
+    };
+    /** Host removes a member (send host_epoch). */
+    Multiplayer.kickLobbyMember = function (title_id, lobby_id, data) {
+        return Multiplayer.request(MultiplayerRoute.routes.kickLobbyMember, data, { title_id: title_id, lobby_id: lobby_id });
+    };
+    /** Invite a player to the lobby (delivered over realtime). */
+    Multiplayer.invitePlayer = function (title_id, lobby_id, data) {
+        return Multiplayer.request(MultiplayerRoute.routes.invitePlayer, data, { title_id: title_id, lobby_id: lobby_id });
+    };
+    /** Per-game multiplayer settings (title administrator JWT). */
+    Multiplayer.getMultiplayerSettings = function (title_id) {
+        return Multiplayer.request(MultiplayerRoute.routes.getMultiplayerSettings, undefined, { title_id: title_id });
+    };
+    /** Change per-game multiplayer settings (title administrator JWT). */
+    Multiplayer.updateMultiplayerSettings = function (title_id, data) {
+        return Multiplayer.request(MultiplayerRoute.routes.updateMultiplayerSettings, data, { title_id: title_id });
+    };
+    /** Connection shares, relay usage, migrations, 429s and unverified share. */
+    Multiplayer.getMultiplayerHealth = function (title_id, params) {
+        return Multiplayer.request(MultiplayerRoute.routes.getMultiplayerHealth, undefined, { title_id: title_id }, params);
+    };
+    // ----- Player Session Token (verified identity) --------------------------
+    Multiplayer.playerToken = null;
+    Multiplayer.runtime = {
+        getToken: function () { return Multiplayer.playerToken; },
+        setToken: function (token) { Multiplayer.playerToken = token; },
+    };
+    /** Disconnect reason codes your UI must handle (show Retry and Leave). */
+    Multiplayer.disconnectReasons = MULTIPLAYER_DISCONNECT_REASONS;
     return Multiplayer;
 }());
 

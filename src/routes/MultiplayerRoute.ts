@@ -64,6 +64,30 @@ class MultiplayerRoute {
     listBans: { url: '/titles/{title_id}/multiplayer/bans', method: HTTP_METHODS.GET },
     createBan: { url: '/titles/{title_id}/multiplayer/bans', method: HTTP_METHODS.POST },
     deleteBan: { url: '/titles/{title_id}/multiplayer/bans/{ban_id}', method: HTTP_METHODS.DELETE },
+
+    // Verified player identity (Player Session Tokens).
+    getPlayerJwks: { url: '/titles/{title_id}/multiplayer/.well-known/jwks.json', method: HTTP_METHODS.GET },
+    issueGuestIdentity: { url: '/titles/{title_id}/multiplayer/identity/guest', method: HTTP_METHODS.POST },
+    issueAccountIdentity: { url: '/titles/{title_id}/multiplayer/identity/account', method: HTTP_METHODS.POST },
+    createIdentityHandoff: { url: '/titles/{title_id}/multiplayer/identity/handoffs', method: HTTP_METHODS.POST },
+    claimIdentityHandoff: { url: '/titles/{title_id}/multiplayer/identity/claim', method: HTTP_METHODS.POST },
+    refreshPlayerToken: { url: '/titles/{title_id}/multiplayer/identity/refresh', method: HTTP_METHODS.POST },
+    verifyPlayerToken: { url: '/titles/{title_id}/multiplayer/identity/verify', method: HTTP_METHODS.POST },
+
+    // ICE/TURN, heartbeat/host migration, events, snapshots, connectivity.
+    getIceServers: { url: '/titles/{title_id}/multiplayer/ice-servers', method: HTTP_METHODS.POST },
+    heartbeatLobby: { url: '/titles/{title_id}/multiplayer/lobbies/{lobby_id}/heartbeat', method: HTTP_METHODS.POST },
+    listLobbyEvents: { url: '/titles/{title_id}/multiplayer/lobbies/{lobby_id}/events', method: HTTP_METHODS.GET },
+    uploadLobbySnapshot: { url: '/titles/{title_id}/multiplayer/lobbies/{lobby_id}/snapshots', method: HTTP_METHODS.POST },
+    getLatestLobbySnapshot: { url: '/titles/{title_id}/multiplayer/lobbies/{lobby_id}/snapshots/latest', method: HTTP_METHODS.GET },
+    reportConnectivity: { url: '/titles/{title_id}/multiplayer/lobbies/{lobby_id}/connectivity', method: HTTP_METHODS.POST },
+    kickLobbyMember: { url: '/titles/{title_id}/multiplayer/lobbies/{lobby_id}/kick', method: HTTP_METHODS.POST },
+    invitePlayer: { url: '/titles/{title_id}/multiplayer/lobbies/{lobby_id}/invite', method: HTTP_METHODS.POST },
+
+    // Developer settings and health (title administrator JWT).
+    getMultiplayerSettings: { url: '/titles/{title_id}/multiplayer/settings', method: HTTP_METHODS.GET },
+    updateMultiplayerSettings: { url: '/titles/{title_id}/multiplayer/settings', method: HTTP_METHODS.PUT },
+    getMultiplayerHealth: { url: '/titles/{title_id}/multiplayer/health', method: HTTP_METHODS.GET },
   };
 
 }

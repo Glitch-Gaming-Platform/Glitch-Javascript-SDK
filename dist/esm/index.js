@@ -55,11 +55,7 @@ typeof SuppressedError === "function" ? SuppressedError : function (error, suppr
     return e.name = "SuppressedError", e.error = error, e.suppressed = suppressed, e;
 };
 
-var global$2 = (typeof global !== "undefined" ? global :
-  typeof self !== "undefined" ? self :
-  typeof window !== "undefined" ? window : {});
-
-var global$1 = (typeof global$2 !== "undefined" ? global$2 :
+var global$1 = (typeof global !== "undefined" ? global :
             typeof self !== "undefined" ? self :
             typeof window !== "undefined" ? window : {});
 
@@ -19916,22 +19912,804 @@ MultiplayerRoute.routes = {
     listBans: { url: '/titles/{title_id}/multiplayer/bans', method: HTTP_METHODS.GET },
     createBan: { url: '/titles/{title_id}/multiplayer/bans', method: HTTP_METHODS.POST },
     deleteBan: { url: '/titles/{title_id}/multiplayer/bans/{ban_id}', method: HTTP_METHODS.DELETE },
+    // Verified player identity (Player Session Tokens).
+    getPlayerJwks: { url: '/titles/{title_id}/multiplayer/.well-known/jwks.json', method: HTTP_METHODS.GET },
+    issueGuestIdentity: { url: '/titles/{title_id}/multiplayer/identity/guest', method: HTTP_METHODS.POST },
+    issueAccountIdentity: { url: '/titles/{title_id}/multiplayer/identity/account', method: HTTP_METHODS.POST },
+    createIdentityHandoff: { url: '/titles/{title_id}/multiplayer/identity/handoffs', method: HTTP_METHODS.POST },
+    claimIdentityHandoff: { url: '/titles/{title_id}/multiplayer/identity/claim', method: HTTP_METHODS.POST },
+    refreshPlayerToken: { url: '/titles/{title_id}/multiplayer/identity/refresh', method: HTTP_METHODS.POST },
+    verifyPlayerToken: { url: '/titles/{title_id}/multiplayer/identity/verify', method: HTTP_METHODS.POST },
+    // ICE/TURN, heartbeat/host migration, events, snapshots, connectivity.
+    getIceServers: { url: '/titles/{title_id}/multiplayer/ice-servers', method: HTTP_METHODS.POST },
+    heartbeatLobby: { url: '/titles/{title_id}/multiplayer/lobbies/{lobby_id}/heartbeat', method: HTTP_METHODS.POST },
+    listLobbyEvents: { url: '/titles/{title_id}/multiplayer/lobbies/{lobby_id}/events', method: HTTP_METHODS.GET },
+    uploadLobbySnapshot: { url: '/titles/{title_id}/multiplayer/lobbies/{lobby_id}/snapshots', method: HTTP_METHODS.POST },
+    getLatestLobbySnapshot: { url: '/titles/{title_id}/multiplayer/lobbies/{lobby_id}/snapshots/latest', method: HTTP_METHODS.GET },
+    reportConnectivity: { url: '/titles/{title_id}/multiplayer/lobbies/{lobby_id}/connectivity', method: HTTP_METHODS.POST },
+    kickLobbyMember: { url: '/titles/{title_id}/multiplayer/lobbies/{lobby_id}/kick', method: HTTP_METHODS.POST },
+    invitePlayer: { url: '/titles/{title_id}/multiplayer/lobbies/{lobby_id}/invite', method: HTTP_METHODS.POST },
+    // Developer settings and health (title administrator JWT).
+    getMultiplayerSettings: { url: '/titles/{title_id}/multiplayer/settings', method: HTTP_METHODS.GET },
+    updateMultiplayerSettings: { url: '/titles/{title_id}/multiplayer/settings', method: HTTP_METHODS.PUT },
+    getMultiplayerHealth: { url: '/titles/{title_id}/multiplayer/health', method: HTTP_METHODS.GET },
 };
 
 /**
- * Steam-style multiplayer APIs for Glitch titles.
+ * Runtime helpers for Glitch multiplayer: verified player identity (PST with
+ * proof of possession), lobby events over Azure Web PubSub with a polling
+ * fallback, lobby heartbeats with host fencing, and WebRTC peer connections
+ * with per-player ICE/TURN credentials that are refreshed before they expire.
  *
- * The multiplayer surface is split into three groups:
- * lobby coordination, voice coordination, server browser/reservations, and short-lived auth tickets.
- * User JWTs can infer the player from the authenticated user. Title-token clients
- * and game clients without a Glitch user session should pass a stable `player_id`.
- * Dedicated servers use `server_token` on heartbeat and server-side ticket validation
- * so they do not need to hold a user JWT or title token.
- *
- * These endpoints are intentionally database-agnostic from the SDK's point of view:
- * callers work with public identifiers, metadata objects, and lifecycle events,
- * while the backend owns how those records are stored.
+ * Exposed through Glitch.api.Multiplayer (createPlayerSession,
+ * connectLobbyEvents, startLobbyHeartbeat, createPeerConnection,
+ * verifyPeerIdentity). Uses fetch and WebCrypto; never logs tokens or
+ * credentials.
  */
+const PLAYER_TOKEN_HEADER = 'X-Glitch-Player-Token';
+const REFRESH_PROOF_PREFIX = 'glitch-pst-refresh:';
+const PEER_PROOF_PREFIX = 'glitch-pst-proof:';
+const MULTIPLAYER_DISCONNECT_REASONS = ['peer_unreachable', 'relay_unavailable', 'host_lost', 'migrating'];
+class MultiplayerApiError extends Error {
+    constructor(status, body) {
+        super((body && body.message) || `Glitch multiplayer request failed with ${status}`);
+        this.name = 'MultiplayerApiError';
+        this.status = status;
+        this.body = body;
+        this.error_code = (body && body.error_code) || null;
+        this.retry_after = body && typeof body.retry_after === 'number' ? body.retry_after : null;
+    }
+}
+function mpCall(ctx, method, path, options = {}) {
+    return __awaiter(this, void 0, void 0, function* () {
+        const base = (Config.getBaseUrl() || 'https://api.glitch.fun/api').replace(/\/+$/, '');
+        const headers = { Accept: 'application/json' };
+        const auth = options.authToken || Config.getAuthToken();
+        if (auth) {
+            headers['Authorization'] = `Bearer ${auth}`;
+        }
+        const token = ctx.getToken();
+        if (token) {
+            headers[PLAYER_TOKEN_HEADER] = token;
+        }
+        if (options.body !== undefined) {
+            headers['Content-Type'] = 'application/json';
+        }
+        Object.assign(headers, options.headers || {});
+        const response = yield fetch(base + path, {
+            method,
+            headers,
+            body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+        });
+        const etag = response.headers && typeof response.headers.get === 'function' ? response.headers.get('ETag') : null;
+        if (response.status === 304 && options.allowNotModified) {
+            return { status: 304, body: null, etag };
+        }
+        let body = null;
+        try {
+            body = yield response.json();
+        }
+        catch (e) {
+            body = null;
+        }
+        if (response.status < 200 || response.status >= 300) {
+            throw new MultiplayerApiError(response.status, body);
+        }
+        return { status: response.status, body, etag };
+    });
+}
+// ----- encoding + WebCrypto ------------------------------------------------
+function base64UrlEncode(bytes) {
+    let binary = '';
+    for (let i = 0; i < bytes.length; i++) {
+        binary += String.fromCharCode(bytes[i]);
+    }
+    return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function base64UrlDecode(value) {
+    const padded = value.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((value.length + 3) % 4);
+    const binary = atob(padded);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+        bytes[i] = binary.charCodeAt(i);
+    }
+    return bytes;
+}
+/** Decodes a JWT payload without verifying it (to read jti/exp of your own token). */
+function decodeJwtPayload(token) {
+    const part = token.split('.')[1] || '';
+    return JSON.parse(new TextDecoder().decode(base64UrlDecode(part)));
+}
+function subtle() {
+    const c = globalThis.crypto;
+    if (!c || !c.subtle) {
+        throw new Error('Glitch multiplayer identity needs WebCrypto (crypto.subtle). Use HTTPS or a current runtime.');
+    }
+    return c.subtle;
+}
+/**
+ * Generates the proof-of-possession key pair. The private key is
+ * non-extractable; only the public JWK is ever sent to Glitch.
+ */
+function generateProofKey() {
+    return __awaiter(this, void 0, void 0, function* () {
+        const s = subtle();
+        try {
+            const pair = yield s.generateKey({ name: 'Ed25519' }, false, ['sign', 'verify']);
+            const jwk = yield s.exportKey('jwk', pair.publicKey);
+            return { alg: 'Ed25519', privateKey: pair.privateKey, publicJwk: { kty: 'OKP', crv: 'Ed25519', x: String(jwk.x) } };
+        }
+        catch (e) {
+            const pair = yield s.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign', 'verify']);
+            const jwk = yield s.exportKey('jwk', pair.publicKey);
+            return { alg: 'ES256', privateKey: pair.privateKey, publicJwk: { kty: 'EC', crv: 'P-256', x: String(jwk.x), y: String(jwk.y) } };
+        }
+    });
+}
+/** base64url signature (Ed25519, or P-256 raw r||s as WebCrypto returns it). */
+function signWithProofKey(key, message) {
+    return __awaiter(this, void 0, void 0, function* () {
+        const data = new TextEncoder().encode(message);
+        const algorithm = key.alg === 'Ed25519' ? { name: 'Ed25519' } : { name: 'ECDSA', hash: 'SHA-256' };
+        const signature = yield subtle().sign(algorithm, key.privateKey, data);
+        return base64UrlEncode(new Uint8Array(signature));
+    });
+}
+function verifyWithJwk(jwk, message, signature) {
+    return __awaiter(this, void 0, void 0, function* () {
+        const s = subtle();
+        if (jwk.kty === 'OKP' && jwk.crv === 'Ed25519') {
+            const key = yield s.importKey('jwk', { kty: 'OKP', crv: 'Ed25519', x: jwk.x }, { name: 'Ed25519' }, false, ['verify']);
+            return s.verify({ name: 'Ed25519' }, key, signature, message);
+        }
+        if (jwk.kty === 'EC' && jwk.crv === 'P-256') {
+            const key = yield s.importKey('jwk', { kty: 'EC', crv: 'P-256', x: jwk.x, y: jwk.y }, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify']);
+            return s.verify({ name: 'ECDSA', hash: 'SHA-256' }, key, signature, message);
+        }
+        return false;
+    });
+}
+function defaultStorage() {
+    try {
+        const storage = globalThis.localStorage;
+        return storage && typeof storage.getItem === 'function' ? storage : null;
+    }
+    catch (e) {
+        return null;
+    }
+}
+class MultiplayerPlayerSession {
+    constructor(ctx, options) {
+        this.ctx = ctx;
+        this.options = options;
+        this.playerId = null;
+        this.kind = null;
+        this.expiresAt = null;
+        this.key = null;
+        this.timer = null;
+        this.stopped = false;
+    }
+    get token() {
+        return this.ctx.getToken();
+    }
+    storageKey() {
+        return `glitch_mp_guest_secret:${this.options.title_id}:${this.options.install_id}`;
+    }
+    storage() {
+        return this.options.storage === undefined ? defaultStorage() : this.options.storage;
+    }
+    /** Issues a PST (guest or account), installs it, and schedules refresh. */
+    start() {
+        return __awaiter(this, void 0, void 0, function* () {
+            this.stopped = false;
+            this.key = yield generateProofKey();
+            const base = `/titles/${this.options.title_id}/multiplayer/identity`;
+            let result;
+            if (this.options.user_token) {
+                result = yield mpCall({ getToken: () => null, setToken: () => undefined }, 'POST', `${base}/account`, {
+                    authToken: this.options.user_token,
+                    body: { public_jwk: this.key.publicJwk },
+                });
+            }
+            else {
+                if (!this.options.install_id) {
+                    throw new Error('createPlayerSession needs install_id (guest) or user_token (account).');
+                }
+                const storage = this.storage();
+                const secret = storage ? storage.getItem(this.storageKey()) : null;
+                result = yield mpCall({ getToken: () => null, setToken: () => undefined }, 'POST', `${base}/guest`, {
+                    body: Object.assign(Object.assign({ install_id: this.options.install_id, public_jwk: this.key.publicJwk }, (secret ? { guest_secret: secret } : {})), (this.options.display_name ? { display_name: this.options.display_name } : {})),
+                });
+                if (storage && result.body && result.body.data && result.body.data.guest_secret) {
+                    storage.setItem(this.storageKey(), result.body.data.guest_secret);
+                }
+            }
+            this.install(result.body.data);
+            return this;
+        });
+    }
+    /** Refreshes the PST with a proof signed by this session's key. */
+    refresh() {
+        return __awaiter(this, void 0, void 0, function* () {
+            const token = this.ctx.getToken();
+            if (!token || !this.key) {
+                yield this.start();
+                return;
+            }
+            const jti = decodeJwtPayload(token).jti;
+            const proof = yield signWithProofKey(this.key, REFRESH_PROOF_PREFIX + jti);
+            try {
+                const result = yield mpCall(this.ctx, 'POST', `/titles/${this.options.title_id}/multiplayer/identity/refresh`, { body: { proof } });
+                this.install(result.body.data);
+            }
+            catch (error) {
+                if (error instanceof MultiplayerApiError && error.status === 401) {
+                    yield this.start();
+                    return;
+                }
+                throw error;
+            }
+        });
+    }
+    /** Answers a peer's nonce challenge: send both values to the peer. */
+    proveIdentity(nonce) {
+        return __awaiter(this, void 0, void 0, function* () {
+            const token = this.ctx.getToken();
+            if (!token || !this.key) {
+                throw new Error('Player session not started.');
+            }
+            return { player_token: token, proof: yield signWithProofKey(this.key, `${PEER_PROOF_PREFIX}${this.options.title_id}:${nonce}`) };
+        });
+    }
+    stop() {
+        this.stopped = true;
+        if (this.timer) {
+            clearTimeout(this.timer);
+            this.timer = null;
+        }
+        this.ctx.setToken(null);
+    }
+    install(data) {
+        this.ctx.setToken(data.player_token);
+        this.playerId = data.player_id;
+        this.kind = data.kind;
+        this.expiresAt = data.expires_at;
+        if (this.options.onToken) {
+            this.options.onToken({ player_id: data.player_id, expires_at: data.expires_at, kind: data.kind });
+        }
+        if (this.timer) {
+            clearTimeout(this.timer);
+        }
+        if (this.stopped) {
+            return;
+        }
+        const refreshAt = Date.parse(data.refresh_before || data.expires_at);
+        const delay = Math.max(5000, (isNaN(refreshAt) ? Date.now() + 600000 : refreshAt) - Date.now());
+        this.timer = setTimeout(() => {
+            this.refresh().catch((error) => this.options.onError && this.options.onError(error));
+        }, delay);
+    }
+}
+// ----- peer verification ---------------------------------------------------
+const jwksCache = {};
+/**
+ * Verifies another player's PST and nonce proof. By default asks Glitch
+ * (/identity/verify), which also checks bans. offline=true verifies locally
+ * against the JWKS (no ban check; needs WebCrypto Ed25519).
+ */
+function verifyPeerIdentity(ctx, args) {
+    return __awaiter(this, void 0, void 0, function* () {
+        if (!args.offline) {
+            const result = yield mpCall(ctx, 'POST', `/titles/${args.title_id}/multiplayer/identity/verify`, {
+                body: Object.assign({ player_token: args.player_token, nonce: args.nonce }, (args.proof ? { proof: args.proof } : {})),
+            });
+            return Object.assign(Object.assign({}, result.body.data), { ban_checked: true });
+        }
+        const fail = (reason) => ({ valid: false, reason, player_id: null, proof_checked: false, ban_checked: false });
+        const parts = args.player_token.split('.');
+        if (parts.length !== 3) {
+            return fail('malformed');
+        }
+        let header;
+        let claims;
+        try {
+            header = JSON.parse(new TextDecoder().decode(base64UrlDecode(parts[0])));
+            claims = JSON.parse(new TextDecoder().decode(base64UrlDecode(parts[1])));
+        }
+        catch (e) {
+            return fail('malformed');
+        }
+        if (header.alg !== 'EdDSA') {
+            return fail('unsupported_algorithm');
+        }
+        const keys = (force) => __awaiter(this, void 0, void 0, function* () {
+            const cached = jwksCache[args.title_id];
+            if (!force && cached && Date.now() - cached.at < 300000) {
+                return cached.keys;
+            }
+            const result = yield mpCall(ctx, 'GET', `/titles/${args.title_id}/multiplayer/.well-known/jwks.json`);
+            jwksCache[args.title_id] = { at: Date.now(), keys: (result.body && result.body.keys) || [] };
+            return jwksCache[args.title_id].keys;
+        });
+        let jwk = (yield keys(false)).find((key) => key.kid === header.kid);
+        if (!jwk) {
+            jwk = (yield keys(true)).find((key) => key.kid === header.kid);
+        }
+        if (!jwk) {
+            return fail('unknown_key');
+        }
+        const signed = new TextEncoder().encode(`${parts[0]}.${parts[1]}`);
+        if (!(yield verifyWithJwk(jwk, signed, base64UrlDecode(parts[2])))) {
+            return fail('bad_signature');
+        }
+        const now = Math.floor(Date.now() / 1000);
+        if (claims.aud !== args.title_id) {
+            return fail('wrong_audience');
+        }
+        if (typeof claims.exp !== 'number' || claims.exp + 60 < now) {
+            return fail('expired');
+        }
+        if (typeof claims.nbf === 'number' && claims.nbf - 60 > now) {
+            return fail('not_yet_valid');
+        }
+        if (!claims.sub || !claims.cnf || !claims.cnf.jwk) {
+            return fail('missing_claims');
+        }
+        let proofChecked = false;
+        if (args.proof) {
+            const message = new TextEncoder().encode(`${PEER_PROOF_PREFIX}${args.title_id}:${args.nonce}`);
+            if (!(yield verifyWithJwk(claims.cnf.jwk, message, base64UrlDecode(args.proof)))) {
+                return Object.assign(Object.assign({}, fail('invalid_proof')), { player_id: claims.sub });
+            }
+            proofChecked = true;
+        }
+        return {
+            valid: true,
+            reason: null,
+            player_id: claims.sub,
+            kind: claims.kind || null,
+            name: claims.name || null,
+            proof_checked: proofChecked,
+            ban_checked: false,
+            expires_at: new Date(claims.exp * 1000).toISOString(),
+        };
+    });
+}
+function connectLobbyEvents(ctx, options) {
+    let mode = 'polling';
+    let lastSequence = options.after_sequence || 0;
+    let etag = null;
+    let socket = null;
+    let pollTimer = null;
+    let reconnectTimer = null;
+    let renewTimer = null;
+    let idle = 0;
+    let reconnectAttempt = 0;
+    let baseInterval = options.poll_interval_ms || 1000;
+    const maxInterval = options.max_poll_interval_ms || 5000;
+    const seenDirect = [];
+    let catchingUp = null;
+    const path = `/titles/${options.title_id}/multiplayer/lobbies/${options.lobby_id}`;
+    const report = (error) => options.onError && options.onError(error);
+    // mode can change while a request is in flight; read it through a function
+    // so TypeScript does not narrow it across awaits.
+    const isClosed = () => mode === 'closed';
+    const setMode = (next) => {
+        if (mode !== next) {
+            mode = next;
+            if (next !== 'closed' && options.onModeChange) {
+                options.onModeChange(next);
+            }
+        }
+    };
+    const deliver = (event) => {
+        if (typeof event.sequence === 'number' && event.lobby_id) {
+            if (event.sequence <= lastSequence) {
+                return;
+            }
+            lastSequence = event.sequence;
+        }
+        else {
+            if (seenDirect.indexOf(event.event_id) !== -1) {
+                return;
+            }
+            seenDirect.push(event.event_id);
+            if (seenDirect.length > 200) {
+                seenDirect.shift();
+            }
+        }
+        try {
+            options.onEvent(event);
+        }
+        catch (error) {
+            report(error);
+        }
+    };
+    const fetchEvents = () => __awaiter(this, void 0, void 0, function* () {
+        const result = yield mpCall(ctx, 'GET', `${path}/events?after_sequence=${lastSequence}&limit=200`, {
+            headers: etag ? { 'If-None-Match': etag } : {},
+            allowNotModified: true,
+        });
+        if (result.etag) {
+            etag = result.etag;
+        }
+        if (result.status === 304 || !result.body) {
+            return false;
+        }
+        const events = result.body.data || [];
+        events.sort((a, b) => (a.sequence || 0) - (b.sequence || 0)).forEach(deliver);
+        return events.length > 0;
+    });
+    const catchUp = () => {
+        if (!catchingUp) {
+            catchingUp = (() => __awaiter(this, void 0, void 0, function* () {
+                try {
+                    // Page until caught up.
+                    for (let i = 0; i < 20 && mode !== 'closed'; i++) {
+                        if (!(yield fetchEvents())) {
+                            break;
+                        }
+                    }
+                }
+                finally {
+                    catchingUp = null;
+                }
+            }))();
+        }
+        return catchingUp;
+    };
+    const schedulePoll = (delay) => {
+        if (pollTimer) {
+            clearTimeout(pollTimer);
+        }
+        pollTimer = setTimeout(poll, delay);
+    };
+    const poll = () => __awaiter(this, void 0, void 0, function* () {
+        pollTimer = null;
+        if (mode !== 'polling') {
+            return;
+        }
+        try {
+            const changed = yield fetchEvents();
+            if (mode !== 'polling') {
+                return;
+            }
+            idle = changed ? 0 : idle + 1;
+            schedulePoll(idle > 3 ? Math.min(maxInterval, baseInterval * Math.pow(2, idle - 3)) : baseInterval);
+        }
+        catch (error) {
+            if (mode !== 'polling') {
+                return;
+            }
+            report(error);
+            if (error instanceof MultiplayerApiError && (error.status === 403 || error.status === 404)) {
+                close();
+                return;
+            }
+            const wait = error instanceof MultiplayerApiError && error.retry_after ? error.retry_after * 1000 : maxInterval;
+            schedulePoll(wait + Math.floor(Math.random() * 500));
+        }
+    });
+    const startPolling = () => {
+        setMode('polling');
+        if (!pollTimer) {
+            schedulePoll(0);
+        }
+    };
+    const scheduleReconnect = () => {
+        if (mode === 'closed' || reconnectTimer) {
+            return;
+        }
+        const delay = Math.min(30000, 1000 * Math.pow(2, reconnectAttempt++)) + Math.floor(Math.random() * 500);
+        reconnectTimer = setTimeout(() => {
+            reconnectTimer = null;
+            openRealtime().catch(report);
+        }, delay);
+    };
+    const openRealtime = () => __awaiter(this, void 0, void 0, function* () {
+        const WS = options.WebSocketImpl || globalThis.WebSocket;
+        if (options.realtime === false || !WS || mode === 'closed') {
+            startPolling();
+            return;
+        }
+        let negotiated;
+        try {
+            const result = yield mpCall(ctx, 'POST', `/titles/${options.title_id}/multiplayer/realtime/negotiate`, {
+                body: { scopes: [{ type: 'lobby', id: options.lobby_id }] },
+            });
+            negotiated = result.body.data;
+        }
+        catch (error) {
+            if (isClosed()) {
+                return;
+            }
+            report(error);
+            startPolling();
+            if (!(error instanceof MultiplayerApiError && error.status === 403)) {
+                scheduleReconnect();
+            }
+            return;
+        }
+        if (isClosed()) {
+            return;
+        }
+        if (negotiated.fallback && negotiated.fallback.suggested_interval_ms && !options.poll_interval_ms) {
+            baseInterval = negotiated.fallback.suggested_interval_ms;
+        }
+        if (!negotiated.configured || !negotiated.url) {
+            startPolling();
+            return;
+        }
+        const ws = new WS(negotiated.url, negotiated.subprotocol || 'json.webpubsub.azure.v1');
+        socket = ws;
+        ws.onopen = () => {
+            if (socket !== ws) {
+                return;
+            }
+            reconnectAttempt = 0;
+            setMode('realtime');
+            if (pollTimer) {
+                clearTimeout(pollTimer);
+                pollTimer = null;
+            }
+            catchUp().catch(report);
+            const expires = Date.parse(negotiated.expires_at || '');
+            if (!isNaN(expires)) {
+                if (renewTimer) {
+                    clearTimeout(renewTimer);
+                }
+                renewTimer = setTimeout(() => {
+                    renewTimer = null;
+                    const old = socket;
+                    socket = null;
+                    try {
+                        old && old.close();
+                    }
+                    catch (e) { /* ignore */ }
+                    openRealtime().catch(report);
+                }, Math.max(5000, expires - Date.now() - 60000));
+            }
+        };
+        ws.onmessage = (message) => {
+            let frame;
+            try {
+                frame = typeof message.data === 'string' ? JSON.parse(message.data) : message.data;
+            }
+            catch (e) {
+                return;
+            }
+            if (!frame || frame.type !== 'message' || frame.data === undefined) {
+                return;
+            }
+            let event = frame.data;
+            if (typeof event === 'string') {
+                try {
+                    event = JSON.parse(event);
+                }
+                catch (e) {
+                    return;
+                }
+            }
+            if (event && typeof event.sequence === 'number' && event.lobby_id && event.sequence > lastSequence + 1) {
+                // Gap: fetch what we missed; the pushed event is included.
+                catchUp().catch(report);
+                return;
+            }
+            deliver(event);
+        };
+        ws.onclose = () => {
+            if (socket !== ws) {
+                return;
+            }
+            socket = null;
+            if (mode === 'closed') {
+                return;
+            }
+            startPolling();
+            scheduleReconnect();
+        };
+        ws.onerror = () => {
+            // onclose follows.
+        };
+    });
+    const close = () => {
+        setMode('closed');
+        [pollTimer, reconnectTimer, renewTimer].forEach((t) => t && clearTimeout(t));
+        pollTimer = reconnectTimer = renewTimer = null;
+        if (socket) {
+            const old = socket;
+            socket = null;
+            try {
+                old.close();
+            }
+            catch (e) { /* ignore */ }
+        }
+    };
+    const stream = {
+        get mode() { return mode; },
+        get lastSequence() { return lastSequence; },
+        close,
+    };
+    return openRealtime().then(() => stream, (error) => {
+        report(error);
+        startPolling();
+        return stream;
+    });
+}
+function startLobbyHeartbeat(ctx, options) {
+    let asHost = !!options.asHost;
+    let hostEpoch = options.hostEpoch;
+    let timer = null;
+    let stopped = false;
+    const schedule = (ms) => {
+        if (!stopped) {
+            timer = setTimeout(() => { beat().catch(() => undefined); }, ms);
+        }
+    };
+    const beat = () => __awaiter(this, void 0, void 0, function* () {
+        if (timer) {
+            clearTimeout(timer);
+            timer = null;
+        }
+        try {
+            const result = yield mpCall(ctx, 'POST', `/titles/${options.title_id}/multiplayer/lobbies/${options.lobby_id}/heartbeat`, {
+                body: Object.assign({ as_host: asHost }, (asHost && typeof hostEpoch === 'number' ? { host_epoch: hostEpoch } : {})),
+            });
+            const status = result.body.data;
+            if (stopped) {
+                return status;
+            }
+            if (status.step_down) {
+                asHost = false;
+                options.onStepDown && options.onStepDown(status);
+            }
+            else if (status.you_are_host) {
+                hostEpoch = status.host_epoch;
+            }
+            options.onStatus && options.onStatus(status);
+            if (status.state !== 'closed') {
+                schedule(status.next_heartbeat_ms || 3000);
+            }
+            return status;
+        }
+        catch (error) {
+            options.onError && options.onError(error);
+            if (error instanceof MultiplayerApiError && (error.status === 403 || error.status === 404)) {
+                stopped = true;
+                throw error;
+            }
+            schedule(error instanceof MultiplayerApiError && error.retry_after ? error.retry_after * 1000 : 3000);
+            throw error;
+        }
+    });
+    schedule(0);
+    return {
+        stop() {
+            stopped = true;
+            if (timer) {
+                clearTimeout(timer);
+                timer = null;
+            }
+        },
+        setHost(nextAsHost, nextEpoch) {
+            asHost = nextAsHost;
+            if (typeof nextEpoch === 'number') {
+                hostEpoch = nextEpoch;
+            }
+        },
+        beat,
+    };
+}
+function fetchIceServers(ctx, title_id, lobby_id) {
+    return __awaiter(this, void 0, void 0, function* () {
+        const result = yield mpCall(ctx, 'POST', `/titles/${title_id}/multiplayer/ice-servers`, { body: lobby_id ? { lobby_id } : {} });
+        return result.body.data;
+    });
+}
+function createPeerConnection(ctx, options) {
+    return __awaiter(this, void 0, void 0, function* () {
+        const PC = options.RTCPeerConnectionImpl || globalThis.RTCPeerConnection;
+        if (!PC) {
+            throw new Error('RTCPeerConnection is not available in this runtime.');
+        }
+        let ice = yield fetchIceServers(ctx, options.title_id, options.lobby_id);
+        const pc = new PC(Object.assign(Object.assign({}, (options.rtcConfig || {})), { iceServers: ice.ice_servers, iceTransportPolicy: ice.ice_transport_policy }));
+        let timer = null;
+        let closed = false;
+        let reported = false;
+        const scheduleRefresh = () => {
+            if (closed) {
+                return;
+            }
+            const at = Date.parse(ice.refresh_at || ice.expires_at);
+            const delay = Math.max(30000, (isNaN(at) ? Date.now() + 3600000 : at) - Date.now());
+            timer = setTimeout(() => { refreshIce().catch((error) => options.onError && options.onError(error)); }, delay);
+        };
+        const refreshIce = () => __awaiter(this, void 0, void 0, function* () {
+            if (timer) {
+                clearTimeout(timer);
+                timer = null;
+            }
+            ice = yield fetchIceServers(ctx, options.title_id, options.lobby_id);
+            if (closed) {
+                return;
+            }
+            const current = typeof pc.getConfiguration === 'function' ? pc.getConfiguration() : {};
+            pc.setConfiguration(Object.assign(Object.assign({}, current), { iceServers: ice.ice_servers, iceTransportPolicy: ice.ice_transport_policy }));
+            if (typeof pc.restartIce === 'function' && pc.connectionState !== 'new') {
+                pc.restartIce();
+            }
+            options.onIceRefresh && options.onIceRefresh(ice);
+            scheduleRefresh();
+        });
+        const failReason = () => (ice.relay_available ? 'peer_unreachable' : 'relay_unavailable');
+        const previous = pc.onconnectionstatechange;
+        pc.onconnectionstatechange = (event) => {
+            if (typeof previous === 'function') {
+                previous.call(pc, event);
+            }
+            if (pc.connectionState === 'failed' && !reported) {
+                reported = true;
+                options.onReason && options.onReason(failReason(), { relay_unavailable_reason: ice.relay_unavailable_reason });
+            }
+            else if (pc.connectionState === 'connected') {
+                reported = false;
+            }
+        };
+        const connectivityReport = () => __awaiter(this, void 0, void 0, function* () {
+            const base = Object.assign({ outcome: 'failed' }, (options.peer_player_id ? { peer_player_id: options.peer_player_id } : {}));
+            if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+                return Object.assign(Object.assign({}, base), { reason: pc.connectionState === 'failed' ? failReason() : 'closed' });
+            }
+            if (typeof pc.getStats !== 'function') {
+                return Object.assign(Object.assign({}, base), { reason: 'timeout' });
+            }
+            const stats = [];
+            (yield pc.getStats()).forEach((value) => stats.push(value));
+            const byId = (id) => stats.find((s) => s.id === id);
+            const transport = stats.find((s) => s.type === 'transport' && s.selectedCandidatePairId);
+            const pair = (transport && byId(transport.selectedCandidatePairId))
+                || stats.find((s) => s.type === 'candidate-pair' && s.state === 'succeeded' && (s.nominated || s.selected));
+            if (!pair) {
+                return Object.assign(Object.assign({}, base), { reason: 'timeout' });
+            }
+            const local = byId(pair.localCandidateId) || {};
+            const remote = byId(pair.remoteCandidateId) || {};
+            const relayed = local.candidateType === 'relay' || remote.candidateType === 'relay';
+            const report = Object.assign(Object.assign({}, base), { outcome: relayed ? 'relay' : 'direct' });
+            if (local.candidateType)
+                report.local_candidate_type = local.candidateType;
+            if (remote.candidateType)
+                report.remote_candidate_type = remote.candidateType;
+            if (relayed && local.relayProtocol)
+                report.relay_protocol = local.relayProtocol;
+            if (typeof pair.currentRoundTripTime === 'number')
+                report.rtt_ms = Math.round(pair.currentRoundTripTime * 1000);
+            if (relayed)
+                report.relay_bytes = (pair.bytesSent || 0) + (pair.bytesReceived || 0);
+            return report;
+        });
+        scheduleRefresh();
+        return {
+            pc,
+            get ice() { return ice; },
+            refreshIce,
+            connectivityReport,
+            close() {
+                closed = true;
+                if (timer) {
+                    clearTimeout(timer);
+                    timer = null;
+                }
+                try {
+                    pc.close();
+                }
+                catch (e) { /* ignore */ }
+            },
+        };
+    });
+}
+
 class Multiplayer {
     /**
      * Search joinable, non-expired lobbies for a title.
@@ -19952,7 +20730,7 @@ class Multiplayer {
      * });
      */
     static searchLobbies(title_id, params) {
-        return Requests.processRoute(MultiplayerRoute.routes.searchLobbies, undefined, { title_id }, params);
+        return Multiplayer.request(MultiplayerRoute.routes.searchLobbies, undefined, { title_id }, params);
     }
     /**
      * Create a lobby and insert the owner as the first joined member.
@@ -19975,7 +20753,7 @@ class Multiplayer {
      * });
      */
     static createLobby(title_id, data) {
-        return Requests.processRoute(MultiplayerRoute.routes.createLobby, data, { title_id });
+        return Multiplayer.request(MultiplayerRoute.routes.createLobby, data, { title_id });
     }
     /**
      * Retrieve a lobby with members and assigned server information when present.
@@ -19987,7 +20765,7 @@ class Multiplayer {
      * @param lobby_id Lobby UUID.
      */
     static showLobby(title_id, lobby_id) {
-        return Requests.processRoute(MultiplayerRoute.routes.showLobby, undefined, { title_id, lobby_id });
+        return Multiplayer.request(MultiplayerRoute.routes.showLobby, undefined, { title_id, lobby_id });
     }
     /**
      * Join a lobby or refresh an existing membership.
@@ -20008,7 +20786,7 @@ class Multiplayer {
      * });
      */
     static joinLobby(title_id, lobby_id, data) {
-        return Requests.processRoute(MultiplayerRoute.routes.joinLobby, data, { title_id, lobby_id });
+        return Multiplayer.request(MultiplayerRoute.routes.joinLobby, data, { title_id, lobby_id });
     }
     /**
      * Leave a lobby.
@@ -20022,7 +20800,7 @@ class Multiplayer {
      * @param data Optional player_id for title-token clients.
      */
     static leaveLobby(title_id, lobby_id, data) {
-        return Requests.processRoute(MultiplayerRoute.routes.leaveLobby, data, { title_id, lobby_id });
+        return Multiplayer.request(MultiplayerRoute.routes.leaveLobby, data, { title_id, lobby_id });
     }
     /**
      * Update lobby metadata, visibility, joinability, limits, or state.
@@ -20036,7 +20814,7 @@ class Multiplayer {
      * @param data Owner identity plus fields to update.
      */
     static updateLobby(title_id, lobby_id, data) {
-        return Requests.processRoute(MultiplayerRoute.routes.updateLobby, data, { title_id, lobby_id });
+        return Multiplayer.request(MultiplayerRoute.routes.updateLobby, data, { title_id, lobby_id });
     }
     /**
      * Assign a registered game server to a lobby.
@@ -20050,7 +20828,7 @@ class Multiplayer {
      * @param data Server UUID and optional lobby state/joinability updates.
      */
     static setLobbyServer(title_id, lobby_id, data) {
-        return Requests.processRoute(MultiplayerRoute.routes.setLobbyServer, data, { title_id, lobby_id });
+        return Multiplayer.request(MultiplayerRoute.routes.setLobbyServer, data, { title_id, lobby_id });
     }
     /**
      * List ordered low-bandwidth lobby messages.
@@ -20064,7 +20842,7 @@ class Multiplayer {
      * @param params Optional sequence cursor and limit.
      */
     static listLobbyMessages(title_id, lobby_id, params) {
-        return Requests.processRoute(MultiplayerRoute.routes.listLobbyMessages, undefined, { title_id, lobby_id }, params);
+        return Multiplayer.request(MultiplayerRoute.routes.listLobbyMessages, undefined, { title_id, lobby_id }, params);
     }
     /**
      * Send a low-bandwidth message to all lobby members.
@@ -20084,7 +20862,7 @@ class Multiplayer {
      * });
      */
     static sendLobbyMessage(title_id, lobby_id, data) {
-        return Requests.processRoute(MultiplayerRoute.routes.sendLobbyMessage, data, { title_id, lobby_id });
+        return Multiplayer.request(MultiplayerRoute.routes.sendLobbyMessage, data, { title_id, lobby_id });
     }
     /**
      * List active/non-expired voice rooms for a title.
@@ -20098,7 +20876,7 @@ class Multiplayer {
      * @param params Optional room filters such as lobby_id, server_id, provider, topology, state, region, and limit.
      */
     static listVoiceRooms(title_id, params) {
-        return Requests.processRoute(MultiplayerRoute.routes.listVoiceRooms, undefined, { title_id }, params);
+        return Multiplayer.request(MultiplayerRoute.routes.listVoiceRooms, undefined, { title_id }, params);
     }
     /**
      * Create a voice room and join the creator as the first participant.
@@ -20128,7 +20906,7 @@ class Multiplayer {
      * });
      */
     static createVoiceRoom(title_id, data) {
-        return Requests.processRoute(MultiplayerRoute.routes.createVoiceRoom, data, { title_id });
+        return Multiplayer.request(MultiplayerRoute.routes.createVoiceRoom, data, { title_id });
     }
     /**
      * Retrieve a voice room with participant media states.
@@ -20141,7 +20919,7 @@ class Multiplayer {
      * @param voice_room_id Voice room UUID.
      */
     static showVoiceRoom(title_id, voice_room_id) {
-        return Requests.processRoute(MultiplayerRoute.routes.showVoiceRoom, undefined, { title_id, voice_room_id });
+        return Multiplayer.request(MultiplayerRoute.routes.showVoiceRoom, undefined, { title_id, voice_room_id });
     }
     /**
      * Update owner-controlled voice room state.
@@ -20156,7 +20934,7 @@ class Multiplayer {
      * @param data Owner player identity and room fields to update.
      */
     static updateVoiceRoom(title_id, voice_room_id, data) {
-        return Requests.processRoute(MultiplayerRoute.routes.updateVoiceRoom, data, { title_id, voice_room_id });
+        return Multiplayer.request(MultiplayerRoute.routes.updateVoiceRoom, data, { title_id, voice_room_id });
     }
     /**
      * Join a voice room and receive a participant-scoped token.
@@ -20171,7 +20949,7 @@ class Multiplayer {
      * @param data Player identity, display name, metadata, and token TTL.
      */
     static joinVoiceRoom(title_id, voice_room_id, data) {
-        return Requests.processRoute(MultiplayerRoute.routes.joinVoiceRoom, data, { title_id, voice_room_id });
+        return Multiplayer.request(MultiplayerRoute.routes.joinVoiceRoom, data, { title_id, voice_room_id });
     }
     /**
      * Heartbeat voice participant state.
@@ -20184,7 +20962,7 @@ class Multiplayer {
      * @param data Participant voice token and mutable media state.
      */
     static heartbeatVoice(data) {
-        return Requests.processRoute(MultiplayerRoute.routes.heartbeatVoice, data);
+        return Multiplayer.request(MultiplayerRoute.routes.heartbeatVoice, data);
     }
     /**
      * Leave the current voice room for a participant token.
@@ -20198,7 +20976,7 @@ class Multiplayer {
      * @param data Participant voice token.
      */
     static leaveVoice(data) {
-        return Requests.processRoute(MultiplayerRoute.routes.leaveVoice, data);
+        return Multiplayer.request(MultiplayerRoute.routes.leaveVoice, data);
     }
     /**
      * Send one ordered voice-room packet.
@@ -20219,7 +20997,7 @@ class Multiplayer {
      * });
      */
     static sendVoicePacket(data) {
-        return Requests.processRoute(MultiplayerRoute.routes.sendVoicePacket, data);
+        return Multiplayer.request(MultiplayerRoute.routes.sendVoicePacket, data);
     }
     /**
      * Poll ordered voice-room packets after a known sequence.
@@ -20232,7 +21010,7 @@ class Multiplayer {
      * @param data Participant token, optional sequence cursor, limit, and self-exclusion flag.
      */
     static pollVoicePackets(data) {
-        return Requests.processRoute(MultiplayerRoute.routes.pollVoicePackets, data);
+        return Multiplayer.request(MultiplayerRoute.routes.pollVoicePackets, data);
     }
     /**
      * Browse public, joinable multiplayer servers for a title.
@@ -20245,7 +21023,7 @@ class Multiplayer {
      * @param params Optional server browser filters.
      */
     static browseServers(title_id, params) {
-        return Requests.processRoute(MultiplayerRoute.routes.browseServers, undefined, { title_id }, params);
+        return Multiplayer.request(MultiplayerRoute.routes.browseServers, undefined, { title_id }, params);
     }
     /**
      * Register or refresh a multiplayer server and receive a one-time server token.
@@ -20272,7 +21050,7 @@ class Multiplayer {
      * });
      */
     static registerServer(title_id, data) {
-        return Requests.processRoute(MultiplayerRoute.routes.registerServer, data, { title_id });
+        return Multiplayer.request(MultiplayerRoute.routes.registerServer, data, { title_id });
     }
     /**
      * Heartbeat a multiplayer server with its dedicated `server_token`.
@@ -20287,7 +21065,7 @@ class Multiplayer {
      * @param data Server token and optional mutable server state.
      */
     static heartbeatServer(title_id, server_id, data) {
-        return Requests.processRoute(MultiplayerRoute.routes.heartbeatServer, data, { title_id, server_id });
+        return Multiplayer.request(MultiplayerRoute.routes.heartbeatServer, data, { title_id, server_id });
     }
     /**
      * Reserve a short-lived slot on a multiplayer server before connecting.
@@ -20302,7 +21080,7 @@ class Multiplayer {
      * @param data Optional player/lobby identity and reservation TTL.
      */
     static reserveServer(title_id, server_id, data) {
-        return Requests.processRoute(MultiplayerRoute.routes.reserveServer, data, { title_id, server_id });
+        return Multiplayer.request(MultiplayerRoute.routes.reserveServer, data, { title_id, server_id });
     }
     /**
      * Heartbeat an open multiplayer session reservation.
@@ -20315,7 +21093,7 @@ class Multiplayer {
      * @param data Reservation token and optional state/TTL.
      */
     static heartbeatSession(data) {
-        return Requests.processRoute(MultiplayerRoute.routes.heartbeatSession, data);
+        return Multiplayer.request(MultiplayerRoute.routes.heartbeatSession, data);
     }
     /**
      * Release an open multiplayer session reservation.
@@ -20328,7 +21106,7 @@ class Multiplayer {
      * @param data Reservation token returned by `reserveServer`.
      */
     static releaseSession(data) {
-        return Requests.processRoute(MultiplayerRoute.routes.releaseSession, data);
+        return Multiplayer.request(MultiplayerRoute.routes.releaseSession, data);
     }
     /**
      * Issue a short-lived multiplayer auth ticket for a player.
@@ -20342,7 +21120,7 @@ class Multiplayer {
      * @param data Player identity, optional remote identity, and TTL.
      */
     static issueAuthTicket(title_id, data) {
-        return Requests.processRoute(MultiplayerRoute.routes.issueAuthTicket, data, { title_id });
+        return Multiplayer.request(MultiplayerRoute.routes.issueAuthTicket, data, { title_id });
     }
     /**
      * Validate a multiplayer auth ticket from a trusted title/user context.
@@ -20356,7 +21134,7 @@ class Multiplayer {
      * @param data Ticket, optional remote identity check, and consume flag.
      */
     static validateAuthTicket(title_id, data) {
-        return Requests.processRoute(MultiplayerRoute.routes.validateAuthTicket, data, { title_id });
+        return Multiplayer.request(MultiplayerRoute.routes.validateAuthTicket, data, { title_id });
     }
     /**
      * Validate an auth ticket as a dedicated server.
@@ -20370,7 +21148,7 @@ class Multiplayer {
      * @param data Server token, player auth ticket, optional remote identity, and consume flag.
      */
     static validateAuthTicketForServer(title_id, server_id, data) {
-        return Requests.processRoute(MultiplayerRoute.routes.validateAuthTicketForServer, data, { title_id, server_id });
+        return Multiplayer.request(MultiplayerRoute.routes.validateAuthTicketForServer, data, { title_id, server_id });
     }
     /**
      * List a player's server favorites or history entries.
@@ -20382,7 +21160,7 @@ class Multiplayer {
      * @param params Optional player and favorite/history filter.
      */
     static listFavorites(title_id, params) {
-        return Requests.processRoute(MultiplayerRoute.routes.listFavorites, undefined, { title_id }, params);
+        return Multiplayer.request(MultiplayerRoute.routes.listFavorites, undefined, { title_id }, params);
     }
     /**
      * Add or update a favorite/history server entry for a player.
@@ -20395,7 +21173,7 @@ class Multiplayer {
      * @param data Favorite/history target and optional metadata.
      */
     static addFavorite(title_id, data) {
-        return Requests.processRoute(MultiplayerRoute.routes.addFavorite, data, { title_id });
+        return Multiplayer.request(MultiplayerRoute.routes.addFavorite, data, { title_id });
     }
     /**
      * Delete a player's favorite/history server entry.
@@ -20410,7 +21188,7 @@ class Multiplayer {
      * @param params Optional player_id for title-token clients.
      */
     static deleteFavorite(title_id, favorite_id, params) {
-        return Requests.processRoute(MultiplayerRoute.routes.deleteFavorite, undefined, { title_id, favorite_id }, params);
+        return Multiplayer.request(MultiplayerRoute.routes.deleteFavorite, undefined, { title_id, favorite_id }, params);
     }
     // -----------------------------------------------------------------------
     // MMO world layer
@@ -20424,7 +21202,7 @@ class Multiplayer {
      * Multiplayer.listRealms('title-uuid', { region: 'us-central', status: 'active' });
      */
     static listRealms(title_id, params) {
-        return Requests.processRoute(MultiplayerRoute.routes.listRealms, undefined, { title_id }, params);
+        return Multiplayer.request(MultiplayerRoute.routes.listRealms, undefined, { title_id }, params);
     }
     /**
      * Create a realm. Requires a title administrator JWT.
@@ -20435,7 +21213,7 @@ class Multiplayer {
      * Multiplayer.createRealm('title-uuid', { name: 'Aurora', region: 'us-central', population_cap: 5000, recommended: true });
      */
     static createRealm(title_id, data) {
-        return Requests.processRoute(MultiplayerRoute.routes.createRealm, data, { title_id });
+        return Multiplayer.request(MultiplayerRoute.routes.createRealm, data, { title_id });
     }
     /**
      * Retrieve a single realm.
@@ -20444,7 +21222,7 @@ class Multiplayer {
      * @param realm_id Realm UUID.
      */
     static showRealm(title_id, realm_id) {
-        return Requests.processRoute(MultiplayerRoute.routes.showRealm, undefined, { title_id, realm_id });
+        return Multiplayer.request(MultiplayerRoute.routes.showRealm, undefined, { title_id, realm_id });
     }
     /**
      * Update a realm (status, population cap, ruleset). Requires a title admin JWT.
@@ -20454,7 +21232,7 @@ class Multiplayer {
      * @param data Fields to update.
      */
     static updateRealm(title_id, realm_id, data) {
-        return Requests.processRoute(MultiplayerRoute.routes.updateRealm, data, { title_id, realm_id });
+        return Multiplayer.request(MultiplayerRoute.routes.updateRealm, data, { title_id, realm_id });
     }
     /**
      * List the zones defined for a realm.
@@ -20464,7 +21242,7 @@ class Multiplayer {
      * @param params Optional zone_type filter.
      */
     static listZones(title_id, realm_id, params) {
-        return Requests.processRoute(MultiplayerRoute.routes.listZones, undefined, { title_id, realm_id }, params);
+        return Multiplayer.request(MultiplayerRoute.routes.listZones, undefined, { title_id, realm_id }, params);
     }
     /**
      * Create a zone in a realm. Requires a title administrator JWT.
@@ -20482,7 +21260,7 @@ class Multiplayer {
      * });
      */
     static createZone(title_id, realm_id, data) {
-        return Requests.processRoute(MultiplayerRoute.routes.createZone, data, { title_id, realm_id });
+        return Multiplayer.request(MultiplayerRoute.routes.createZone, data, { title_id, realm_id });
     }
     /**
      * List the active/other instances (runtime copies) of a zone.
@@ -20492,7 +21270,7 @@ class Multiplayer {
      * @param params Optional state filter.
      */
     static listInstances(title_id, zone_id, params) {
-        return Requests.processRoute(MultiplayerRoute.routes.listInstances, undefined, { title_id, zone_id }, params);
+        return Multiplayer.request(MultiplayerRoute.routes.listInstances, undefined, { title_id, zone_id }, params);
     }
     /**
      * Retrieve a single instance.
@@ -20501,7 +21279,7 @@ class Multiplayer {
      * @param instance_id Instance UUID.
      */
     static showInstance(title_id, instance_id) {
-        return Requests.processRoute(MultiplayerRoute.routes.showInstance, undefined, { title_id, instance_id });
+        return Multiplayer.request(MultiplayerRoute.routes.showInstance, undefined, { title_id, instance_id });
     }
     /**
      * List players present in an instance. Pass grid_cell (and optional radius) to
@@ -20515,7 +21293,7 @@ class Multiplayer {
      * Multiplayer.listInstancePresence('title-uuid', 'instance-uuid', { grid_cell: '12:8', radius: 1 });
      */
     static listInstancePresence(title_id, instance_id, params) {
-        return Requests.processRoute(MultiplayerRoute.routes.listInstancePresence, undefined, { title_id, instance_id }, params);
+        return Multiplayer.request(MultiplayerRoute.routes.listInstancePresence, undefined, { title_id, instance_id }, params);
     }
     /**
      * Enter a zone. The backend places the player into an active instance with
@@ -20534,7 +21312,7 @@ class Multiplayer {
      * });
      */
     static enterZone(title_id, data) {
-        return Requests.processRoute(MultiplayerRoute.routes.enterZone, data, { title_id });
+        return Multiplayer.request(MultiplayerRoute.routes.enterZone, data, { title_id });
     }
     /**
      * Update presence (position, heading, rich status) and refresh the TTL. Call
@@ -20544,7 +21322,7 @@ class Multiplayer {
      * @param data New position/status for the player.
      */
     static updatePresence(title_id, data) {
-        return Requests.processRoute(MultiplayerRoute.routes.updatePresence, data, { title_id });
+        return Multiplayer.request(MultiplayerRoute.routes.updatePresence, data, { title_id });
     }
     /**
      * Leave the world. Frees the player's instance slot and realm population.
@@ -20553,7 +21331,7 @@ class Multiplayer {
      * @param data Optional player_id for title-token clients.
      */
     static leaveWorld(title_id, data) {
-        return Requests.processRoute(MultiplayerRoute.routes.leaveWorld, data, { title_id });
+        return Multiplayer.request(MultiplayerRoute.routes.leaveWorld, data, { title_id });
     }
     // -----------------------------------------------------------------------
     // Matchmaking
@@ -20569,7 +21347,7 @@ class Multiplayer {
      * Multiplayer.enqueueTicket('title-uuid', { player_id: 'steam:765...', queue: 'ranked_2v2', skill: 1840, region: 'us-central' });
      */
     static enqueueTicket(title_id, data) {
-        return Requests.processRoute(MultiplayerRoute.routes.enqueueTicket, data, { title_id });
+        return Multiplayer.request(MultiplayerRoute.routes.enqueueTicket, data, { title_id });
     }
     /**
      * Poll a matchmaking ticket. A queued ticket past its TTL is reported as
@@ -20579,7 +21357,7 @@ class Multiplayer {
      * @param ticket_id Ticket UUID.
      */
     static showTicket(title_id, ticket_id) {
-        return Requests.processRoute(MultiplayerRoute.routes.showTicket, undefined, { title_id, ticket_id });
+        return Multiplayer.request(MultiplayerRoute.routes.showTicket, undefined, { title_id, ticket_id });
     }
     /**
      * Cancel a queued matchmaking ticket.
@@ -20588,7 +21366,7 @@ class Multiplayer {
      * @param ticket_id Ticket UUID.
      */
     static cancelTicket(title_id, ticket_id) {
-        return Requests.processRoute(MultiplayerRoute.routes.cancelTicket, undefined, { title_id, ticket_id });
+        return Multiplayer.request(MultiplayerRoute.routes.cancelTicket, undefined, { title_id, ticket_id });
     }
     // -----------------------------------------------------------------------
     // Real-time negotiate + trust/moderation
@@ -20605,7 +21383,7 @@ class Multiplayer {
      * Multiplayer.negotiateRealtime('title-uuid', { player_id: 'steam:765...', scopes: [{ type: 'instance', id: 'instance-uuid' }] });
      */
     static negotiateRealtime(title_id, data) {
-        return Requests.processRoute(MultiplayerRoute.routes.negotiateRealtime, data, { title_id });
+        return Multiplayer.request(MultiplayerRoute.routes.negotiateRealtime, data, { title_id });
     }
     /**
      * List bans for a title. Requires a title administrator JWT.
@@ -20614,7 +21392,7 @@ class Multiplayer {
      * @param params Optional scope/player/source filters and active_only.
      */
     static listBans(title_id, params) {
-        return Requests.processRoute(MultiplayerRoute.routes.listBans, undefined, { title_id }, params);
+        return Multiplayer.request(MultiplayerRoute.routes.listBans, undefined, { title_id }, params);
     }
     /**
      * Ban a player at a scope (title/realm/lobby/server/voice). Requires a title
@@ -20626,7 +21404,7 @@ class Multiplayer {
      * Multiplayer.createBan('title-uuid', { player_id: 'steam:765...', scope: 'title', reason: 'Cheating: aimbot' });
      */
     static createBan(title_id, data) {
-        return Requests.processRoute(MultiplayerRoute.routes.createBan, data, { title_id });
+        return Multiplayer.request(MultiplayerRoute.routes.createBan, data, { title_id });
     }
     /**
      * Lift a ban. Requires a title administrator JWT.
@@ -20635,9 +21413,155 @@ class Multiplayer {
      * @param ban_id Ban UUID.
      */
     static deleteBan(title_id, ban_id) {
-        return Requests.processRoute(MultiplayerRoute.routes.deleteBan, undefined, { title_id, ban_id });
+        return Multiplayer.request(MultiplayerRoute.routes.deleteBan, undefined, { title_id, ban_id });
+    }
+    /**
+     * Use this Player Session Token on every multiplayer call
+     * (sent as X-Glitch-Player-Token next to the title token). createPlayerSession
+     * sets and refreshes it for you.
+     */
+    static setPlayerToken(token) {
+        Multiplayer.playerToken = token;
+    }
+    static getPlayerToken() {
+        return Multiplayer.playerToken;
+    }
+    static clearPlayerToken() {
+        Multiplayer.playerToken = null;
+    }
+    static request(route, data, routeReplace, params) {
+        if (!Multiplayer.playerToken) {
+            return Requests.processRoute(route, data, routeReplace, params);
+        }
+        return Requests.processRoute(route, data, routeReplace, params, { headers: { [PLAYER_TOKEN_HEADER]: Multiplayer.playerToken } });
+    }
+    /**
+     * Get a verified identity and keep it fresh. Generates a non-extractable
+     * proof key (Ed25519, or P-256 where Ed25519 is unavailable), issues a guest
+     * PST bound to install_id (or an account PST with user_token), stores
+     * guest_secret (localStorage by default), sets the player token for all
+     * Multiplayer calls, and refreshes it before refresh_before.
+     *
+     * @example
+     * const session = await Multiplayer.createPlayerSession({ title_id, install_id });
+     * session.playerId; // "guest_..."
+     */
+    static createPlayerSession(options) {
+        return new MultiplayerPlayerSession(Multiplayer.runtime, options).start();
+    }
+    /**
+     * Verify another player's PST and their signature over your nonce before
+     * trusting their player_id. Default asks Glitch (also checks bans);
+     * offline: true verifies against the JWKS locally (no ban check).
+     */
+    static verifyPeerIdentity(args) {
+        return verifyPeerIdentity(Multiplayer.runtime, args);
+    }
+    /**
+     * Subscribe to a lobby's ordered events. Uses the realtime WebSocket when the
+     * game has it, otherwise (or when the socket drops) polls events with
+     * ETag/304 and after_sequence, and catches up after every reconnect. Each
+     * event is delivered once, in sequence order.
+     */
+    static connectLobbyEvents(options) {
+        return connectLobbyEvents(Multiplayer.runtime, options);
+    }
+    /**
+     * Heartbeat a lobby at the server's next_heartbeat_ms. Hosts pass asHost and
+     * hostEpoch; onStepDown fires when a newer host exists.
+     */
+    static startLobbyHeartbeat(options) {
+        return startLobbyHeartbeat(Multiplayer.runtime, options);
+    }
+    /**
+     * Create an RTCPeerConnection with this player's own STUN/TURN credentials.
+     * Refreshes them and calls restartIce() before they expire; onReason gets
+     * peer_unreachable or relay_unavailable when the connection fails.
+     */
+    static createPeerConnection(options) {
+        return createPeerConnection(Multiplayer.runtime, options);
+    }
+    /** Public keys for verifying PSTs offline (select by kid). */
+    static getPlayerJwks(title_id) {
+        return Multiplayer.request(MultiplayerRoute.routes.getPlayerJwks, undefined, { title_id });
+    }
+    /** Issue a guest PST bound to install_id (title token). Store the returned guest_secret. */
+    static issueGuestIdentity(title_id, data) {
+        return Multiplayer.request(MultiplayerRoute.routes.issueGuestIdentity, data, { title_id });
+    }
+    /** Issue an account PST; the configured auth token must be the player's Glitch user JWT. */
+    static issueAccountIdentity(title_id, data) {
+        return Multiplayer.request(MultiplayerRoute.routes.issueAccountIdentity, data, { title_id });
+    }
+    /** Hosted login: create a one-time claim code for return_origin (user JWT). */
+    static createIdentityHandoff(title_id, data) {
+        return Multiplayer.request(MultiplayerRoute.routes.createIdentityHandoff, data, { title_id });
+    }
+    /** Hosted login: exchange the claim code for an account PST (title token). */
+    static claimIdentityHandoff(title_id, data) {
+        return Multiplayer.request(MultiplayerRoute.routes.claimIdentityHandoff, data, { title_id });
+    }
+    /** Refresh the current PST; proof signs "glitch-pst-refresh:{jti}". */
+    static refreshPlayerToken(title_id, data) {
+        return Multiplayer.request(MultiplayerRoute.routes.refreshPlayerToken, data, { title_id });
+    }
+    /** Server-side check of a peer's PST, nonce proof and bans. */
+    static verifyPlayerToken(title_id, data) {
+        return Multiplayer.request(MultiplayerRoute.routes.verifyPlayerToken, data, { title_id });
+    }
+    /** STUN + per-player TURN credentials for RTCPeerConnection. */
+    static getIceServers(title_id, data) {
+        return Multiplayer.request(MultiplayerRoute.routes.getIceServers, data || {}, { title_id });
+    }
+    /** Lobby presence heartbeat; returns host_epoch and step_down. */
+    static heartbeatLobby(title_id, lobby_id, data) {
+        return Multiplayer.request(MultiplayerRoute.routes.heartbeatLobby, data || {}, { title_id, lobby_id });
+    }
+    /** Ordered lobby events after a sequence (polling fallback / catch-up). */
+    static listLobbyEvents(title_id, lobby_id, params) {
+        return Multiplayer.request(MultiplayerRoute.routes.listLobbyEvents, undefined, { title_id, lobby_id }, params);
+    }
+    /** Host-only snapshot upload, fenced by host_epoch. */
+    static uploadLobbySnapshot(title_id, lobby_id, data) {
+        return Multiplayer.request(MultiplayerRoute.routes.uploadLobbySnapshot, data, { title_id, lobby_id });
+    }
+    /** Latest snapshot (members only); payload is base64. */
+    static getLatestLobbySnapshot(title_id, lobby_id) {
+        return Multiplayer.request(MultiplayerRoute.routes.getLatestLobbySnapshot, undefined, { title_id, lobby_id });
+    }
+    /** Report direct/relay/failed outcomes; feeds host election and health. */
+    static reportConnectivity(title_id, lobby_id, data) {
+        return Multiplayer.request(MultiplayerRoute.routes.reportConnectivity, data, { title_id, lobby_id });
+    }
+    /** Host removes a member (send host_epoch). */
+    static kickLobbyMember(title_id, lobby_id, data) {
+        return Multiplayer.request(MultiplayerRoute.routes.kickLobbyMember, data, { title_id, lobby_id });
+    }
+    /** Invite a player to the lobby (delivered over realtime). */
+    static invitePlayer(title_id, lobby_id, data) {
+        return Multiplayer.request(MultiplayerRoute.routes.invitePlayer, data, { title_id, lobby_id });
+    }
+    /** Per-game multiplayer settings (title administrator JWT). */
+    static getMultiplayerSettings(title_id) {
+        return Multiplayer.request(MultiplayerRoute.routes.getMultiplayerSettings, undefined, { title_id });
+    }
+    /** Change per-game multiplayer settings (title administrator JWT). */
+    static updateMultiplayerSettings(title_id, data) {
+        return Multiplayer.request(MultiplayerRoute.routes.updateMultiplayerSettings, data, { title_id });
+    }
+    /** Connection shares, relay usage, migrations, 429s and unverified share. */
+    static getMultiplayerHealth(title_id, params) {
+        return Multiplayer.request(MultiplayerRoute.routes.getMultiplayerHealth, undefined, { title_id }, params);
     }
 }
+// ----- Player Session Token (verified identity) --------------------------
+Multiplayer.playerToken = null;
+Multiplayer.runtime = {
+    getToken: () => Multiplayer.playerToken,
+    setToken: (token) => { Multiplayer.playerToken = token; },
+};
+/** Disconnect reason codes your UI must handle (show Retry and Leave). */
+Multiplayer.disconnectReasons = MULTIPLAYER_DISCONNECT_REASONS;
 
 class ServerOperationsRoute {
 }

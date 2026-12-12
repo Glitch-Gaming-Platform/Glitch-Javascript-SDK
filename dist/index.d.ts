@@ -9389,6 +9389,156 @@ declare class Crm {
     private static festivalSubmissionFormData;
 }
 
+type MultiplayerDisconnectReason = 'peer_unreachable' | 'relay_unavailable' | 'host_lost' | 'migrating';
+interface MultiplayerRuntimeContext {
+    getToken(): string | null;
+    setToken(token: string | null): void;
+}
+interface MultiplayerKeyValueStorage {
+    getItem(key: string): string | null;
+    setItem(key: string, value: string): void;
+}
+interface MultiplayerPlayerSessionOptions {
+    title_id: string;
+    /** Glitch install UUID (guest identity). Not needed with user_token. */
+    install_id?: string;
+    display_name?: string;
+    /** The player's Glitch user JWT: issues an account PST instead of a guest one. */
+    user_token?: string;
+    /** Where guest_secret is kept. Defaults to localStorage when available. */
+    storage?: MultiplayerKeyValueStorage | null;
+    /** Called after every issue/refresh. */
+    onToken?: (token: {
+        player_id: string;
+        expires_at: string;
+        kind: string;
+    }) => void;
+    onError?: (error: unknown) => void;
+}
+declare class MultiplayerPlayerSession {
+    private ctx;
+    private options;
+    playerId: string | null;
+    kind: string | null;
+    expiresAt: string | null;
+    private key;
+    private timer;
+    private stopped;
+    constructor(ctx: MultiplayerRuntimeContext, options: MultiplayerPlayerSessionOptions);
+    get token(): string | null;
+    private storageKey;
+    private storage;
+    /** Issues a PST (guest or account), installs it, and schedules refresh. */
+    start(): Promise<this>;
+    /** Refreshes the PST with a proof signed by this session's key. */
+    refresh(): Promise<void>;
+    /** Answers a peer's nonce challenge: send both values to the peer. */
+    proveIdentity(nonce: string): Promise<{
+        player_token: string;
+        proof: string;
+    }>;
+    stop(): void;
+    private install;
+}
+interface MultiplayerPeerVerification {
+    valid: boolean;
+    reason: string | null;
+    player_id: string | null;
+    kind?: string | null;
+    name?: string | null;
+    proof_checked: boolean;
+    ban_checked: boolean;
+    expires_at?: string | null;
+}
+interface MultiplayerLobbyEventEnvelope {
+    event_id: string;
+    type: string;
+    title_id: string;
+    lobby_id?: string;
+    player_id?: string;
+    sequence?: number;
+    host_epoch?: number;
+    occurred_at: string;
+    data: Record<string, any>;
+}
+interface MultiplayerLobbyEventsOptions {
+    title_id: string;
+    lobby_id: string;
+    onEvent: (event: MultiplayerLobbyEventEnvelope) => void;
+    onModeChange?: (mode: 'realtime' | 'polling') => void;
+    onError?: (error: unknown) => void;
+    /** Start after this sequence (default 0: replay kept history). */
+    after_sequence?: number;
+    /** Base polling interval; default comes from negotiate (about 1 s). */
+    poll_interval_ms?: number;
+    /** Slowest polling interval when nothing changes (default 5000). */
+    max_poll_interval_ms?: number;
+    /** Set false to skip the WebSocket and only poll. */
+    realtime?: boolean;
+    /** WebSocket implementation (defaults to the global WebSocket). */
+    WebSocketImpl?: any;
+}
+interface MultiplayerLobbyEventStream {
+    readonly mode: 'realtime' | 'polling' | 'closed';
+    readonly lastSequence: number;
+    close(): void;
+}
+interface MultiplayerLobbyHeartbeatOptions {
+    title_id: string;
+    lobby_id: string;
+    asHost?: boolean;
+    hostEpoch?: number;
+    onStatus?: (status: any) => void;
+    /** You sent as_host but a newer host exists: stop acting as host now. */
+    onStepDown?: (status: any) => void;
+    onError?: (error: unknown) => void;
+}
+interface MultiplayerLobbyHeartbeat {
+    stop(): void;
+    setHost(asHost: boolean, hostEpoch?: number): void;
+    beat(): Promise<any>;
+}
+interface MultiplayerIceServersData {
+    ice_servers: RTCIceServer[];
+    ice_transport_policy: RTCIceTransportPolicy;
+    ttl_seconds: number;
+    expires_at: string;
+    refresh_at: string;
+    relay_available: boolean;
+    relay_unavailable_reason: string | null;
+    providers: string[];
+    player_id: string;
+}
+interface MultiplayerPeerConnectionOptions {
+    title_id: string;
+    lobby_id?: string;
+    peer_player_id?: string;
+    onReason?: (reason: MultiplayerDisconnectReason, detail: {
+        relay_unavailable_reason: string | null;
+    }) => void;
+    onIceRefresh?: (ice: MultiplayerIceServersData) => void;
+    onError?: (error: unknown) => void;
+    rtcConfig?: RTCConfiguration;
+    RTCPeerConnectionImpl?: any;
+}
+interface MultiplayerConnectivityReport {
+    peer_player_id?: string;
+    outcome: 'direct' | 'relay' | 'failed';
+    local_candidate_type?: string;
+    remote_candidate_type?: string;
+    relay_protocol?: string;
+    rtt_ms?: number;
+    relay_bytes?: number;
+    reason?: string;
+}
+interface MultiplayerPeerConnection {
+    pc: RTCPeerConnection;
+    readonly ice: MultiplayerIceServersData;
+    refreshIce(): Promise<void>;
+    connectivityReport(): Promise<MultiplayerConnectivityReport>;
+    close(): void;
+}
+
 type MultiplayerLobbyType = 'public' | 'invisible' | 'friends_only' | 'private';
 type MultiplayerLobbyState = 'waiting' | 'ready' | 'in_game' | 'closed';
 type MultiplayerLobbyMemberStatus = 'joined' | 'left' | 'disconnected' | 'kicked' | 'banned';
@@ -9418,6 +9568,9 @@ interface MultiplayerLobbyMember {
     joined_at?: string | null;
     last_seen_at?: string | null;
     left_at?: string | null;
+    connection_state?: string | null;
+    last_heartbeat_at?: string | null;
+    reachability_score?: number | null;
 }
 interface MultiplayerServer {
     id: string;
@@ -9464,6 +9617,11 @@ interface MultiplayerLobby {
     metadata: MultiplayerMetadata;
     last_activity_at?: string | null;
     expires_at?: string | null;
+    /** Increments on every host change; send it on owner-only calls. */
+    host_epoch?: number;
+    event_sequence?: number;
+    host_migrated_at?: string | null;
+    ended_reason?: string | null;
     created_at?: string | null;
     updated_at?: string | null;
     members?: MultiplayerLobbyMember[];
@@ -9619,6 +9777,8 @@ interface MultiplayerLeaveLobbyRequest {
 }
 interface MultiplayerUpdateLobbyRequest {
     player_id?: string;
+    /** Your host_epoch; stale values get 409 stale_host_epoch. */
+    host_epoch?: number;
     lobby_type?: MultiplayerLobbyType;
     state?: MultiplayerLobbyState;
     joinable?: boolean;
@@ -9632,6 +9792,7 @@ interface MultiplayerUpdateLobbyRequest {
 }
 interface MultiplayerSetLobbyServerRequest {
     player_id?: string;
+    host_epoch?: number;
     server_id: string;
     state?: MultiplayerLobbyState;
     joinable?: boolean;
@@ -9798,6 +9959,9 @@ interface MultiplayerVoiceRoomTokenResponse {
     voice_room: MultiplayerVoiceRoom;
     participant: MultiplayerVoiceParticipant;
     voice_token: string;
+    /** This participant's own STUN/TURN servers (SDK 5.3.0+). */
+    ice_servers?: RTCIceServer[];
+    ice?: MultiplayerIceServersData;
 }
 interface MultiplayerVoiceHeartbeatRequest {
     voice_token: string;
@@ -10058,6 +10222,17 @@ interface MultiplayerRealtimeNegotiateResponse {
     groups: string[];
     access_token: string | null;
     expires_at: string | null;
+    subprotocol?: string;
+    player_id?: string;
+    identity?: 'verified' | 'unverified';
+    send_groups?: string[];
+    group_map?: Record<string, string>;
+    max_message_bytes?: number;
+    fallback?: {
+        mode: 'polling';
+        suggested_interval_ms: number;
+        [key: string]: any;
+    };
 }
 /**
  * Steam-style multiplayer APIs for Glitch titles.
@@ -10073,6 +10248,147 @@ interface MultiplayerRealtimeNegotiateResponse {
  * callers work with public identifiers, metadata objects, and lifecycle events,
  * while the backend owns how those records are stored.
  */
+type MultiplayerIdentityMode = 'legacy' | 'verified_preferred' | 'verified_required';
+interface MultiplayerPublicJwk {
+    kty: 'OKP' | 'EC';
+    crv: 'Ed25519' | 'P-256';
+    x: string;
+    y?: string;
+}
+interface MultiplayerPlayerTokenResponse {
+    player_id: string;
+    kind: 'guest' | 'account';
+    player_token: string;
+    token_type: 'PST';
+    expires_at: string;
+    expires_in: number;
+    refresh_before: string;
+    header: string;
+    jwks_url: string;
+    guest_secret?: string;
+    linked_player_id?: string | null;
+}
+interface MultiplayerGuestIdentityRequest {
+    install_id: string;
+    public_jwk: MultiplayerPublicJwk;
+    guest_secret?: string;
+    display_name?: string;
+}
+interface MultiplayerAccountIdentityRequest {
+    public_jwk: MultiplayerPublicJwk;
+    link_guest?: {
+        install_id: string;
+        guest_secret: string;
+    };
+}
+interface MultiplayerIdentityHandoffRequest {
+    return_origin: string;
+    nonce: string;
+}
+interface MultiplayerIdentityClaimRequest {
+    claim_code: string;
+    nonce: string;
+    return_origin: string;
+    public_jwk: MultiplayerPublicJwk;
+}
+interface MultiplayerRefreshPlayerTokenRequest {
+    proof: string;
+    public_jwk?: MultiplayerPublicJwk;
+}
+interface MultiplayerVerifyPlayerTokenRequest {
+    player_token: string;
+    nonce: string;
+    proof?: string;
+}
+interface MultiplayerLobbyHeartbeatRequest {
+    as_host?: boolean;
+    host_epoch?: number;
+    player_id?: string;
+}
+interface MultiplayerLobbyHeartbeatStatus {
+    lobby_id: string;
+    state: MultiplayerLobbyState;
+    ended_reason?: string | null;
+    host_epoch: number;
+    owner_player_id: string;
+    you_are_host: boolean;
+    step_down: boolean;
+    event_sequence: number;
+    host_loss_seconds: number;
+    next_heartbeat_ms: number;
+    members: Array<{
+        player_id: string;
+        present: boolean;
+        connection_state?: string | null;
+        reachability_score?: number | null;
+    }>;
+}
+interface MultiplayerLobbyEventsParams {
+    after_sequence?: number;
+    limit?: number;
+    player_id?: string;
+}
+interface MultiplayerSnapshotUploadRequest {
+    host_epoch: number;
+    sequence: number;
+    payload?: string;
+    data?: any;
+    content_type?: string;
+    player_id?: string;
+}
+interface MultiplayerSnapshot {
+    id: string;
+    lobby_id: string;
+    host_epoch: number;
+    sequence: number;
+    size_bytes: number;
+    checksum: string;
+    content_type: string;
+    created_by_player_id: string;
+    created_at?: string | null;
+    payload?: string;
+    current_host_epoch?: number;
+    owner_player_id?: string;
+}
+interface MultiplayerConnectivityRequest {
+    nat_type?: string;
+    reports: Array<{
+        peer_player_id?: string;
+        outcome: 'direct' | 'relay' | 'failed';
+        local_candidate_type?: 'host' | 'srflx' | 'prflx' | 'relay';
+        remote_candidate_type?: 'host' | 'srflx' | 'prflx' | 'relay';
+        relay_protocol?: 'udp' | 'tcp' | 'tls';
+        rtt_ms?: number;
+        relay_bytes?: number;
+        reason?: 'peer_unreachable' | 'relay_unavailable' | 'host_lost' | 'migrating' | 'timeout' | 'closed';
+    }>;
+    player_id?: string;
+}
+interface MultiplayerKickRequest {
+    target_player_id: string;
+    reason?: string;
+    host_epoch?: number;
+    player_id?: string;
+}
+interface MultiplayerInviteRequest {
+    target_player_id: string;
+    message?: string;
+    player_id?: string;
+}
+interface MultiplayerSettings {
+    identity_mode: MultiplayerIdentityMode;
+    realtime_enabled: boolean;
+    turn_enabled: boolean;
+    ice_transport_policy: 'all' | 'relay';
+    relay_quota_gb_per_month: number;
+    host_loss_seconds: number;
+    auto_host_migration: boolean;
+    snapshot_max_bytes: number;
+    title_requests_per_minute: number;
+}
+interface MultiplayerCreatePlayerSessionOptions extends Omit<MultiplayerPlayerSessionOptions, 'title_id'> {
+    title_id: string;
+}
 declare class Multiplayer {
     /**
      * Search joinable, non-expired lobbies for a title.
@@ -10671,6 +10987,109 @@ declare class Multiplayer {
      * @param ban_id Ban UUID.
      */
     static deleteBan<T = MultiplayerDeleteBanResponse>(title_id: string, ban_id: string): AxiosPromise<Response<T>>;
+    private static playerToken;
+    private static runtime;
+    /** Disconnect reason codes your UI must handle (show Retry and Leave). */
+    static disconnectReasons: MultiplayerDisconnectReason[];
+    /**
+     * Use this Player Session Token on every multiplayer call
+     * (sent as X-Glitch-Player-Token next to the title token). createPlayerSession
+     * sets and refreshes it for you.
+     */
+    static setPlayerToken(token: string | null): void;
+    static getPlayerToken(): string | null;
+    static clearPlayerToken(): void;
+    private static request;
+    /**
+     * Get a verified identity and keep it fresh. Generates a non-extractable
+     * proof key (Ed25519, or P-256 where Ed25519 is unavailable), issues a guest
+     * PST bound to install_id (or an account PST with user_token), stores
+     * guest_secret (localStorage by default), sets the player token for all
+     * Multiplayer calls, and refreshes it before refresh_before.
+     *
+     * @example
+     * const session = await Multiplayer.createPlayerSession({ title_id, install_id });
+     * session.playerId; // "guest_..."
+     */
+    static createPlayerSession(options: MultiplayerCreatePlayerSessionOptions): Promise<MultiplayerPlayerSession>;
+    /**
+     * Verify another player's PST and their signature over your nonce before
+     * trusting their player_id. Default asks Glitch (also checks bans);
+     * offline: true verifies against the JWKS locally (no ban check).
+     */
+    static verifyPeerIdentity(args: {
+        title_id: string;
+        player_token: string;
+        nonce: string;
+        proof?: string;
+        offline?: boolean;
+    }): Promise<MultiplayerPeerVerification>;
+    /**
+     * Subscribe to a lobby's ordered events. Uses the realtime WebSocket when the
+     * game has it, otherwise (or when the socket drops) polls events with
+     * ETag/304 and after_sequence, and catches up after every reconnect. Each
+     * event is delivered once, in sequence order.
+     */
+    static connectLobbyEvents(options: MultiplayerLobbyEventsOptions): Promise<MultiplayerLobbyEventStream>;
+    /**
+     * Heartbeat a lobby at the server's next_heartbeat_ms. Hosts pass asHost and
+     * hostEpoch; onStepDown fires when a newer host exists.
+     */
+    static startLobbyHeartbeat(options: MultiplayerLobbyHeartbeatOptions): MultiplayerLobbyHeartbeat;
+    /**
+     * Create an RTCPeerConnection with this player's own STUN/TURN credentials.
+     * Refreshes them and calls restartIce() before they expire; onReason gets
+     * peer_unreachable or relay_unavailable when the connection fails.
+     */
+    static createPeerConnection(options: MultiplayerPeerConnectionOptions): Promise<MultiplayerPeerConnection>;
+    /** Public keys for verifying PSTs offline (select by kid). */
+    static getPlayerJwks<T = {
+        keys: Array<Record<string, string>>;
+    }>(title_id: string): AxiosPromise<Response<T>>;
+    /** Issue a guest PST bound to install_id (title token). Store the returned guest_secret. */
+    static issueGuestIdentity<T = MultiplayerPlayerTokenResponse>(title_id: string, data: MultiplayerGuestIdentityRequest): AxiosPromise<Response<T>>;
+    /** Issue an account PST; the configured auth token must be the player's Glitch user JWT. */
+    static issueAccountIdentity<T = MultiplayerPlayerTokenResponse>(title_id: string, data: MultiplayerAccountIdentityRequest): AxiosPromise<Response<T>>;
+    /** Hosted login: create a one-time claim code for return_origin (user JWT). */
+    static createIdentityHandoff<T = any>(title_id: string, data: MultiplayerIdentityHandoffRequest): AxiosPromise<Response<T>>;
+    /** Hosted login: exchange the claim code for an account PST (title token). */
+    static claimIdentityHandoff<T = MultiplayerPlayerTokenResponse>(title_id: string, data: MultiplayerIdentityClaimRequest): AxiosPromise<Response<T>>;
+    /** Refresh the current PST; proof signs "glitch-pst-refresh:{jti}". */
+    static refreshPlayerToken<T = MultiplayerPlayerTokenResponse>(title_id: string, data: MultiplayerRefreshPlayerTokenRequest): AxiosPromise<Response<T>>;
+    /** Server-side check of a peer's PST, nonce proof and bans. */
+    static verifyPlayerToken<T = MultiplayerPeerVerification>(title_id: string, data: MultiplayerVerifyPlayerTokenRequest): AxiosPromise<Response<T>>;
+    /** STUN + per-player TURN credentials for RTCPeerConnection. */
+    static getIceServers<T = MultiplayerIceServersData>(title_id: string, data?: {
+        lobby_id?: string;
+    }): AxiosPromise<Response<T>>;
+    /** Lobby presence heartbeat; returns host_epoch and step_down. */
+    static heartbeatLobby<T = MultiplayerLobbyHeartbeatStatus>(title_id: string, lobby_id: string, data?: MultiplayerLobbyHeartbeatRequest): AxiosPromise<Response<T>>;
+    /** Ordered lobby events after a sequence (polling fallback / catch-up). */
+    static listLobbyEvents<T = MultiplayerLobbyEventEnvelope[]>(title_id: string, lobby_id: string, params?: MultiplayerLobbyEventsParams): AxiosPromise<Response<T>>;
+    /** Host-only snapshot upload, fenced by host_epoch. */
+    static uploadLobbySnapshot<T = MultiplayerSnapshot>(title_id: string, lobby_id: string, data: MultiplayerSnapshotUploadRequest): AxiosPromise<Response<T>>;
+    /** Latest snapshot (members only); payload is base64. */
+    static getLatestLobbySnapshot<T = MultiplayerSnapshot>(title_id: string, lobby_id: string): AxiosPromise<Response<T>>;
+    /** Report direct/relay/failed outcomes; feeds host election and health. */
+    static reportConnectivity<T = {
+        recorded: number;
+        reachability_score: number;
+    }>(title_id: string, lobby_id: string, data: MultiplayerConnectivityRequest): AxiosPromise<Response<T>>;
+    /** Host removes a member (send host_epoch). */
+    static kickLobbyMember<T = MultiplayerLobbyMember>(title_id: string, lobby_id: string, data: MultiplayerKickRequest): AxiosPromise<Response<T>>;
+    /** Invite a player to the lobby (delivered over realtime). */
+    static invitePlayer<T = {
+        invited: boolean;
+        delivered_realtime: boolean;
+    }>(title_id: string, lobby_id: string, data: MultiplayerInviteRequest): AxiosPromise<Response<T>>;
+    /** Per-game multiplayer settings (title administrator JWT). */
+    static getMultiplayerSettings<T = MultiplayerSettings>(title_id: string): AxiosPromise<Response<T>>;
+    /** Change per-game multiplayer settings (title administrator JWT). */
+    static updateMultiplayerSettings<T = MultiplayerSettings>(title_id: string, data: Partial<MultiplayerSettings>): AxiosPromise<Response<T>>;
+    /** Connection shares, relay usage, migrations, 429s and unverified share. */
+    static getMultiplayerHealth<T = any>(title_id: string, params?: {
+        hours?: number;
+    }): AxiosPromise<Response<T>>;
 }
 
 declare class ServerOperations {
