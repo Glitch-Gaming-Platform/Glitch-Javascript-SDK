@@ -3891,12 +3891,14 @@ declare class SocialPosts {
      */
     static removeMedia<T>(post_id: string, media_id: string, params?: Record<string, any>): AxiosPromise<Response<T>>;
     /**
-    * Reschedule a post that has failed.
+    * Reschedule a post. A failed post is retried at data.scheduled_at (or in about 5 minutes when
+    * omitted). A post that has not been published yet (pending or scheduled) is moved to
+    * data.scheduled_at, which is required for it. Published posts cannot be rescheduled.
     *
     * @see https://api.glitch.fun/api/documentation#/Social%20Media%20Posts/addMediaToSocialMediaPost
     *
     * @param post_id The ID of the social media post.
-    * @param data The data to be sent in the request body.
+    * @param data The data to be sent in the request body, e.g. { scheduled_at: '2030-01-31T15:00:00Z' }.
     *
     * @returns promise
     */

@@ -55,7 +55,11 @@ typeof SuppressedError === "function" ? SuppressedError : function (error, suppr
     return e.name = "SuppressedError", e.error = error, e.suppressed = suppressed, e;
 };
 
-var global$1 = (typeof global !== "undefined" ? global :
+var global$2 = (typeof global !== "undefined" ? global :
+  typeof self !== "undefined" ? self :
+  typeof window !== "undefined" ? window : {});
+
+var global$1 = (typeof global$2 !== "undefined" ? global$2 :
             typeof self !== "undefined" ? self :
             typeof window !== "undefined" ? window : {});
 
@@ -11862,12 +11866,14 @@ class SocialPosts {
         return Requests.processRoute(SocialPostsRoute.routes.removeMedia, {}, { post_id: post_id, media_id: media_id }, params);
     }
     /**
-    * Reschedule a post that has failed.
+    * Reschedule a post. A failed post is retried at data.scheduled_at (or in about 5 minutes when
+    * omitted). A post that has not been published yet (pending or scheduled) is moved to
+    * data.scheduled_at, which is required for it. Published posts cannot be rescheduled.
     *
     * @see https://api.glitch.fun/api/documentation#/Social%20Media%20Posts/addMediaToSocialMediaPost
     *
     * @param post_id The ID of the social media post.
-    * @param data The data to be sent in the request body.
+    * @param data The data to be sent in the request body, e.g. { scheduled_at: '2030-01-31T15:00:00Z' }.
     *
     * @returns promise
     */

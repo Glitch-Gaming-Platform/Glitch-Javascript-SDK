@@ -33,7 +33,11 @@
         return e.name = "SuppressedError", e.error = error, e.suppressed = suppressed, e;
     };
 
-    var global$1 = (typeof global !== "undefined" ? global :
+    var global$2 = (typeof global !== "undefined" ? global :
+      typeof self !== "undefined" ? self :
+      typeof window !== "undefined" ? window : {});
+
+    var global$1 = (typeof global$2 !== "undefined" ? global$2 :
                 typeof self !== "undefined" ? self :
                 typeof window !== "undefined" ? window : {});
 
