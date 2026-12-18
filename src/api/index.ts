@@ -115,3 +115,4 @@ export { default as FestivalNetworking } from './FestivalNetworking';
 export { default as Microtransactions } from './Microtransactions';
 export { default as Preorders } from './Preorders';
 export { default as Discounts } from './Discounts';
+export { default as Credits } from './Credits';

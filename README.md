@@ -81,3 +81,11 @@ allowed token, or change global SDK auth as a commerce workaround. SDK3.15.0
 supports the player flow; SDK4 management is separate. The guide documents exact
 hosted HTTPS versus local/testing origins, optional integration evidence, the
 published-version compatibility tests and the SDK 4.0.1 follow-up.
+
+**Glitch Credits** (SDK 5.4.0): players can pay on the Glitch-hosted checkout with
+a cross-game Glitch Credits wallet (100 credits = US$1). Games need no integration
+changes and never see a player's balance; there is no game-callable spend method.
+Developers can opt out per game (`accept_glitch_credits`), override a product's
+`credit_price`, and read `Microtransactions.creditsEarnings`. `Glitch.api.Credits`
+is for the Glitch frontend's own wallet pages with the player's Glitch JWT, never
+game code. See the Glitch Credits section of the guide.

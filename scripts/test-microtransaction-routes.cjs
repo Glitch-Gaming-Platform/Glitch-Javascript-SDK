@@ -96,6 +96,7 @@ test('every new route executes with its exact method/path, envelope and per-requ
     ['reconcileRefund', () => Microtransactions.reconcileRefund(title, 'refund-1')],
     ['payouts', () => Microtransactions.listPayouts(title, { environment: 'sandbox', order_id: 'order-1' })],
     ['earnings', () => Microtransactions.earnings(title, { environment: 'sandbox' })],
+    ['creditsEarnings', () => Microtransactions.creditsEarnings(title, { environment: 'sandbox' })],
     ['orders', () => Microtransactions.listOrders(title, { environment: 'sandbox' })],
     ['order', () => Microtransactions.getOrder(title, 'order-1', { playerToken: 'test-player-token' })],
     ['reconcileOrder', () => Microtransactions.reconcileOrder(title, 'order-1')],
