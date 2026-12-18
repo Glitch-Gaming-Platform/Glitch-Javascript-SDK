@@ -12876,6 +12876,21 @@ type MicrotransactionPayoutStatus = 'pending' | 'transferred' | 'bank_paid' | 'b
 type MicrotransactionFulfillmentStatus = 'not_ready' | 'pending' | 'delivered' | 'retrying' | 'failed' | 'revoked' | 'partially_recovered';
 type MicrotransactionAbility = 'commerce:read' | 'commerce:write' | 'commerce:finance' | 'commerce:fulfill';
 type MicrotransactionErrorCode = 'authentication_required' | 'permission_denied' | 'not_found' | 'not_eligible' | 'quote_expired' | 'already_owned' | 'idempotency_conflict' | 'payment_unknown' | 'rate_limited' | 'invalid_revenue_configuration' | 'fulfillment_pending' | 'provider_unavailable';
+/**
+ * Glitch Credits checkout errors (409 unless noted). Returned only to the
+ * Glitch-hosted checkout page; game code never pays with credits.
+ * `credits_confirmation_required` is 403: the request did not come from the hosted page.
+ */
+type MicrotransactionCreditsErrorCode = 'insufficient_credits' | 'credits_not_accepted' | 'wallet_frozen' | 'wallet_debt' | 'credit_price_changed' | 'credits_confirmation_required';
+/** How an order was paid. Also present on server-fulfillment delivery payloads. */
+type MicrotransactionPaymentMethod = 'card' | 'glitch_credits' | 'xsolla';
+/** Why a product or checkout session cannot be paid with Glitch Credits; null when it can. */
+type MicrotransactionCreditsUnavailableReason = 'title_opted_out' | 'no_usd_price' | 'below_minimum' | 'channel_unavailable' | 'credits_unavailable' | 'restore';
+/**
+ * Where the catalog is being shown. Mobile app-store channels never show credit
+ * prices (store payment rules); web shows them when the title accepts credits.
+ */
+type MicrotransactionDistributionChannel = 'web' | 'steam' | 'itch' | 'ios_app_store' | 'google_play' | (string & {});
 /** The backend's JSON envelope; Axios returns this envelope in response.data. */
 interface MicrotransactionResponse<T> {
     data: T;
@@ -12944,6 +12959,12 @@ interface MicrotransactionCatalogFilter extends MicrotransactionEnvironmentFilte
     country?: string;
     currency?: string;
     channel?: 'web';
+    /**
+     * Optional distribution channel the game build is running in. The catalog's
+     * credit_price/accepts_credits respect it: mobile-store channels hide credits.
+     * Omit for the default (web) behavior.
+     */
+    distribution_channel?: MicrotransactionDistributionChannel;
 }
 interface MicrotransactionMedia {
     id: string;
@@ -12992,10 +13013,17 @@ interface MicrotransactionProductInput {
     starts_at?: string | null;
     ends_at?: string | null;
     max_per_order?: number;
+    /**
+     * Glitch Credits price override: an integer 50–100000, or null to clear the
+     * override and use the derived price (100 credits per US$1 of the USD price,
+     * rounded up). Players see the effective credit price only on the
+     * Glitch-hosted checkout; games need no changes.
+     */
+    credit_price?: number | null;
     /** @deprecated Ignored compatibility field. Title authorization and immutable-data validation remain required. */
     confirm?: boolean;
 }
-interface MicrotransactionProduct extends Omit<MicrotransactionProductInput, 'confirm' | 'status' | 'media_ids'> {
+interface MicrotransactionProduct extends Omit<MicrotransactionProductInput, 'confirm' | 'status' | 'media_ids' | 'credit_price'> {
     id: string;
     title_id: string;
     status: MicrotransactionProductStatus;
@@ -13004,6 +13032,20 @@ interface MicrotransactionProduct extends Omit<MicrotransactionProductInput, 'co
     media: MicrotransactionMedia[];
     created_at: string;
     updated_at: string;
+    /**
+     * Effective Glitch Credits price (integer credits; 100 credits = US$1), or null
+     * when the product cannot be bought with credits. Equals credit_price_override
+     * when set, otherwise the USD price in cents. Absent on older backends.
+     */
+    credit_price?: number | null;
+    /** The developer's override (50–100000), or null when the price is derived. Admin responses only. */
+    credit_price_override?: number | null;
+    /** Whether the product can be paid with Glitch Credits on the hosted checkout (title opt-in, USD price or override, at least 50 credits, channel allows it). */
+    accepts_credits?: boolean;
+    /** Present while a sale runs. credit_price is the sale credit price. */
+    discount?: (Record<string, unknown> & {
+        credit_price?: number | null;
+    }) | null;
 }
 /** Read-only collection facts, not tax exemption or a determination of tax owed. */
 interface MicrotransactionTaxCollection {
@@ -13196,10 +13238,25 @@ interface MicrotransactionSettingsInput {
     support_email?: string | null;
     /** @deprecated Legacy delivery alias requiring BOTH commerce:write and commerce:fulfill; prefer updateDeliverySettings/getDeliverySettings. */
     webhook_url?: string | null;
+    /**
+     * Accept Glitch Credits on the Glitch-hosted checkout (default true). Turning
+     * it off hides credit prices and the credits payment option for this title.
+     * Games need no integration changes either way.
+     */
+    accept_glitch_credits?: boolean;
     /** @deprecated Ignored compatibility field. Authorized title editors save directly; actual provider/sales restrictions remain. */
     confirm?: boolean;
 }
-interface MicrotransactionSettings extends Omit<Required<MicrotransactionSettingsInput>, 'confirm'> {
+/** Read-only Glitch Credits facts returned with settings. */
+interface MicrotransactionCreditsSettingsInfo {
+    /** 100 credits = US$1. */
+    credits_per_usd: 100;
+    /** Lowest credit price a product can have (50). */
+    minimum_credit_price: number;
+    /** Whether Glitch has enabled credits in the live environment. */
+    live_enabled: boolean;
+}
+interface MicrotransactionSettings extends Omit<Required<MicrotransactionSettingsInput>, 'confirm' | 'accept_glitch_credits'> {
     title_id: string;
     branding: MicrotransactionBranding;
     integration_verified: boolean;
@@ -13207,6 +13264,10 @@ interface MicrotransactionSettings extends Omit<Required<MicrotransactionSetting
     commission_basis_points: 1200;
     fee_policy: 'developer_pays_provider_costs';
     readiness: MicrotransactionReadiness;
+    /** Default true. Absent on older backends. */
+    accept_glitch_credits?: boolean;
+    /** Absent on older backends. */
+    credits?: MicrotransactionCreditsSettingsInfo;
 }
 interface MicrotransactionCatalog {
     title: {
@@ -13270,7 +13331,11 @@ interface MicrotransactionOrder {
     provider_fee_minor: number | null;
     payment_status: MicrotransactionPaymentStatus;
     fulfillment_status: MicrotransactionFulfillmentStatus;
-    provider: 'stripe' | 'xsolla' | null;
+    provider: 'stripe' | 'xsolla' | 'glitch_credits' | null;
+    /** How the order was paid. Absent on older backends. */
+    payment_method?: MicrotransactionPaymentMethod;
+    /** Credits spent when payment_method is 'glitch_credits'. */
+    credits_spent?: number | null;
     created_at: string;
     paid_at: string | null;
     refunded_minor: number;
@@ -13380,23 +13445,68 @@ interface MicrotransactionCheckoutSession {
     return_origin: string;
     nonce: string;
     support_email: string | null;
+    /**
+     * Whether this session can be paid with Glitch Credits. Never includes the
+     * player's balance: the hosted page reads it from Credits.wallet() with the
+     * player's Glitch JWT. Absent on older backends.
+     */
+    credits?: MicrotransactionCheckoutCredits;
+}
+interface MicrotransactionCheckoutCredits {
+    accepted: boolean;
+    /** Credits to charge now (sale price while a discount runs), or null. */
+    credit_price: number | null;
+    /** Pre-sale credit price, or null. */
+    original_credit_price: number | null;
+    reason: MicrotransactionCreditsUnavailableReason | null;
 }
 interface MicrotransactionCheckoutInput {
     /** UUID retained for retries of the same purchase, never reused for different goods. */
     idempotency_key: string;
     accept_terms: true;
+    /**
+     * GLITCH-HOSTED CHECKOUT PAGE ONLY. 'glitch_credits' pays from the signed-in
+     * player's wallet after the player explicitly confirms on that page. The
+     * backend rejects it (403 credits_confirmation_required) unless the request
+     * comes from the Glitch frontend origin with the player's JWT. Games never
+     * send this; omit it for the card flow.
+     */
+    payment_method?: 'glitch_credits';
+    /**
+     * GLITCH-HOSTED CHECKOUT PAGE ONLY. Required with payment_method
+     * 'glitch_credits': the exact credit_price shown to the player. A mismatch
+     * returns 409 credit_price_changed with the current price; show it and ask again.
+     */
+    confirm_credit_price?: number;
 }
 interface MicrotransactionCheckoutResult {
     order: MicrotransactionOrder;
     checkout_url: string | null;
     status: MicrotransactionPaymentStatus;
-    provider: 'stripe' | 'xsolla';
+    provider: 'stripe' | 'xsolla' | 'glitch_credits';
     quote: MicrotransactionQuote;
-    /** Provider's limited embedded-checkout secret if this route supports embedded checkout. */
+    /** Provider's limited embedded-checkout secret if this route supports embedded checkout. Null for credits. */
     client_secret?: string | null;
-    /** Public provider key only. Never a Stripe secret key. */
+    /** Public provider key only. Never a Stripe secret key. Null for credits. */
     publishable_key?: string | null;
-    ui_mode: 'embedded' | 'xsolla';
+    ui_mode: 'embedded' | 'xsolla' | 'credits';
+    /** Credits payments only: the hosted page's own wallet update. Never passed to games. */
+    credits?: {
+        spent: number;
+        balance_after: number;
+    };
+}
+/** 409 insufficient_credits body on the hosted credits checkout. */
+interface MicrotransactionInsufficientCreditsError extends MicrotransactionError {
+    code: 'insufficient_credits';
+    required: number;
+    balance: number;
+    shortfall: number;
+    suggested_pack: {
+        credits: number;
+        currency: string;
+        amount_minor: number;
+    };
 }
 interface MicrotransactionHandoff {
     event: {
@@ -13462,7 +13572,39 @@ interface MicrotransactionEarnings {
     payouts_enabled: boolean;
     reserve_days?: number;
 }
-type MicrotransactionOperation = 'settings.get' | 'settings.update' | 'products.list' | 'products.create' | 'products.update' | 'products.archive' | 'providers.list' | 'providers.update' | 'providers.refresh' | 'providers.onboarding' | 'readiness.get' | 'orders.list' | 'orders.get' | 'orders.reconcile' | 'earnings.get' | 'refunds.list' | 'refunds.get' | 'refunds.create' | 'refunds.request' | 'refunds.reconcile' | 'delivery.settings.get' | 'delivery.settings.update' | 'deliveries.list' | 'deliveries.replay' | 'deliveries.acknowledge' | 'payouts.list' | 'integration.get' | 'integration.verify';
+/** Per-currency Glitch Credits revenue for a title. Amounts are integer minor units. */
+interface MicrotransactionCreditsEarningsCurrency {
+    currency: string;
+    orders: number;
+    credits_spent: number;
+    gross_minor: number;
+    commission_minor: number;
+    developer_minor: number;
+    held_minor: number;
+    released_minor: number;
+    reversed_minor: number;
+    dispute_fees_minor: number;
+    available_minor: number;
+    paid_minor: number;
+}
+interface MicrotransactionCreditsEarnings {
+    environment: MicrotransactionEnvironment;
+    commission_basis_points: number;
+    reserve_days: number;
+    payouts_enabled: boolean;
+    payout_minimum_minor: Record<string, number>;
+    currencies: MicrotransactionCreditsEarningsCurrency[];
+    sweeps: Array<{
+        id: string;
+        currency: string;
+        gross_minor: number;
+        fee_minor: number;
+        amount_minor: number;
+        status: string;
+        created_at: string;
+    }>;
+}
+type MicrotransactionOperation = 'settings.get' | 'settings.update' | 'products.list' | 'products.create' | 'products.update' | 'products.archive' | 'providers.list' | 'providers.update' | 'providers.refresh' | 'providers.onboarding' | 'readiness.get' | 'orders.list' | 'orders.get' | 'orders.reconcile' | 'earnings.get' | 'refunds.list' | 'refunds.get' | 'refunds.create' | 'refunds.request' | 'refunds.reconcile' | 'delivery.settings.get' | 'delivery.settings.update' | 'deliveries.list' | 'deliveries.replay' | 'deliveries.acknowledge' | 'payouts.list' | 'integration.get' | 'integration.verify' | 'credits.settings.get' | 'credits.settings.update' | 'products.credit_price.set' | 'credits.earnings.get';
 interface MicrotransactionOperationCapability {
     operation: MicrotransactionOperation;
     description: string;
@@ -13470,7 +13612,8 @@ interface MicrotransactionOperationCapability {
     input_schema: Record<string, unknown>;
     http_method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
     mutates: boolean;
-    requires_confirmation: false;
+    /** True for credits.settings.update and products.credit_price.set: send confirm: true inside arguments after showing the preview. */
+    requires_confirmation: boolean;
     requires_human_approval: false;
     examples: Array<Record<string, unknown>>;
     output_description: string;
@@ -13563,6 +13706,12 @@ declare class Microtransactions {
     }>>;
     /** Admin read of separate-currency balances; pending is not withdrawable revenue. */
     static earnings(title_id: string, params?: MicrotransactionEnvironmentFilter, options?: MicrotransactionRequestOptions): AxiosPromise<MicrotransactionResponse<MicrotransactionEarnings>>;
+    /**
+     * Glitch Credits revenue for this title (commerce:finance): per-currency gross,
+     * commission, holds, releases, reversals and payout sweeps. Credit-paid orders
+     * also appear in listOrders with payment_method 'glitch_credits'.
+     */
+    static creditsEarnings(title_id: string, params?: MicrotransactionEnvironmentFilter, options?: MicrotransactionRequestOptions): AxiosPromise<MicrotransactionResponse<MicrotransactionCreditsEarnings>>;
     /** Admin paginated redacted orders. Page 1–10000/per_page 1–100 (default 25); own-player history is separate. */
     static listOrders(title_id: string, params?: MicrotransactionOrderListFilters, options?: MicrotransactionRequestOptions): AxiosPromise<MicrotransactionResponse<{
         orders: MicrotransactionOrder[];
@@ -13596,7 +13745,11 @@ declare class Microtransactions {
     static getFramePolicy(title_id: string, options?: MicrotransactionRequestOptions): AxiosPromise<MicrotransactionResponse<MicrotransactionFramePolicy>>;
     /** Bind once to the existing authenticated account. Cannot reassign another player's purchase. */
     static authenticateCheckoutSession(title_id: string, session_id: string, options: MicrotransactionSessionOptions): AxiosPromise<MicrotransactionResponse<MicrotransactionCheckoutSession>>;
-    /** Bound-user JWT + session capability. Reuse the idempotency key after a network timeout. */
+    /**
+     * Bound-user JWT + session capability. Reuse the idempotency key after a network timeout.
+     * payment_method 'glitch_credits' / confirm_credit_price are for the Glitch-hosted
+     * checkout page only (explicit player confirmation); the backend refuses them elsewhere.
+     */
     static checkout(title_id: string, session_id: string, data: MicrotransactionCheckoutInput, options: MicrotransactionSessionOptions): AxiosPromise<MicrotransactionResponse<MicrotransactionCheckoutResult>>;
     /** Query original provider; never creates another charge. Pending/unknown remains non-terminal. */
     static reconcileCheckoutSession(title_id: string, session_id: string, options: MicrotransactionSessionOptions): AxiosPromise<MicrotransactionResponse<MicrotransactionOrder>>;
@@ -14038,6 +14191,181 @@ declare class Discounts {
     }, options?: DiscountRequestOptions): AxiosPromise<Response<{
         sent_to: string;
     }>>;
+}
+
+/**
+ * Glitch Credits: a cross-game player wallet on the player's Glitch account.
+ *
+ * 100 credits = US$1 list value. Paid credits never expire. Closed loop: no
+ * cash-out, transfers or gifting.
+ *
+ * WHO MAY CALL THIS MODULE
+ * - Only the Glitch frontend itself (wallet page and the Glitch-hosted checkout),
+ *   authenticated with the player's Glitch account JWT (`Authorization: Bearer <jwt>`,
+ *   set through `Glitch.config.setAuthToken`). Scoped `gl_player_` commerce tokens
+ *   and `gl_mcp_` tokens are rejected by the backend.
+ * - NEVER call it from game code. Games never see a player's balance, and there is
+ *   no game-callable spend method: credits are spent only when the player explicitly
+ *   confirms a purchase on the Glitch-hosted checkout page
+ *   (`Microtransactions.checkout` with `payment_method: 'glitch_credits'`, which the
+ *   backend accepts only from the Glitch frontend origin). Games keep using the
+ *   normal hosted checkout and handoff; no integration changes are needed.
+ */
+type CreditsEnvironment = 'live' | 'sandbox';
+type CreditsWalletStatus = 'active' | 'frozen' | 'closed';
+type CreditsTransactionType = 'topup' | 'spend' | 'order_refund' | 'topup_refund' | 'chargeback_clawback' | 'adjustment' | 'debt_repayment' | 'sandbox_grant';
+type CreditsTopupStatus = 'created' | 'action_required' | 'pending' | 'paid' | 'failed' | 'canceled' | 'refunded' | 'partially_refunded' | 'disputed';
+/** Top-up error codes (409 unless noted; `topup_rate_limited` is 429). Body: `{ code, message }`. */
+type CreditsTopupErrorCode = 'email_verification_required' | 'wallet_frozen' | 'wallet_closed' | 'max_balance_exceeded' | 'daily_cap_exceeded' | 'monthly_cap_exceeded' | 'credits_unavailable' | 'topup_rate_limited';
+interface CreditsRequestOptions extends Pick<AxiosRequestConfig, 'signal' | 'timeout'> {
+}
+interface CreditsPack {
+    credits: number;
+    currency: string;
+    /** Price in the currency's minor units. */
+    amount_minor: number;
+    /** US-dollar face value in cents (credits / 100 dollars). */
+    usd_face_minor: number;
+}
+interface CreditsLimits {
+    daily_cap_credits: number;
+    monthly_cap_credits: number;
+    remaining_daily_credits: number;
+    remaining_monthly_credits: number;
+}
+interface CreditsWallet {
+    environment: CreditsEnvironment;
+    balance: number;
+    debt: number;
+    status: CreditsWalletStatus;
+    spendable: boolean;
+    credits_per_usd: 100;
+    max_balance: number;
+    minimum_pack_credits: number;
+    currencies: string[];
+    /** Packs priced in the requested currency (default USD). */
+    packs: CreditsPack[];
+    limits: CreditsLimits;
+    email_verified: boolean;
+    verified_email_required: boolean;
+    /** Whether credits are enabled for this environment. */
+    available: boolean;
+    last_activity_at: string | null;
+    deletion_notice: string;
+}
+interface CreditsTransaction {
+    id: string;
+    type: CreditsTransactionType;
+    /** Signed: positive adds credits, negative removes them. */
+    credits: number;
+    balance_after: number;
+    debt_after: number;
+    title: {
+        id: string;
+        name: string;
+    } | null;
+    order_id: string | null;
+    topup_id: string | null;
+    description: string;
+    created_at: string;
+}
+interface CreditsPagination {
+    page: number;
+    per_page: number;
+    total: number;
+    last_page: number;
+    has_more_pages: boolean;
+}
+interface CreditsTopup {
+    id: string;
+    environment: CreditsEnvironment;
+    credits: number;
+    currency: string;
+    amount_minor: number;
+    tax_minor: number;
+    total_minor: number;
+    status: CreditsTopupStatus;
+    credits_remaining: number;
+    refundable: boolean;
+    created_at: string;
+    paid_at: string | null;
+}
+interface CreditsTopupInput {
+    environment: CreditsEnvironment;
+    /** One of the pack sizes from wallet()/packs(). */
+    credits: number;
+    currency: string;
+    /** Stable 16–128 character key. Retrying with the same key returns the same top-up. */
+    idempotency_key: string;
+}
+interface CreditsCreatedTopup {
+    topup: CreditsTopup;
+    status: CreditsTopupStatus;
+    /** Mount Stripe Embedded Checkout with client_secret + publishable_key, then call reconcileTopup(). */
+    ui_mode: 'embedded';
+    client_secret: string | null;
+    publishable_key: string | null;
+}
+interface CreditsRefundRequestInput {
+    /** 3–2000 characters. */
+    reason: string;
+    topup_id?: string;
+}
+declare class Credits {
+    /** The signed-in player's wallet: balance, debt, status, packs (for `currency`, default USD) and limits. Player JWT only; never from game code. */
+    static wallet(params?: {
+        environment?: CreditsEnvironment;
+        currency?: string;
+    }, options?: CreditsRequestOptions): AxiosPromise<Response<CreditsWallet>>;
+    /** Top-up packs priced in a currency. Player JWT only; never from game code. */
+    static packs(params?: {
+        currency?: string;
+    }, options?: CreditsRequestOptions): AxiosPromise<Response<{
+        currency: string;
+        packs: CreditsPack[];
+    }>>;
+    /** The player's own credit ledger, newest first. Player JWT only; never from game code. */
+    static transactions(params?: {
+        environment?: CreditsEnvironment;
+        page?: number;
+        per_page?: number;
+    }, options?: CreditsRequestOptions): AxiosPromise<Response<{
+        transactions: CreditsTransaction[];
+        pagination: CreditsPagination;
+    }>>;
+    /** The player's top-ups. Player JWT only; never from game code. */
+    static topups(params?: {
+        environment?: CreditsEnvironment;
+    }, options?: CreditsRequestOptions): AxiosPromise<Response<{
+        topups: CreditsTopup[];
+    }>>;
+    /**
+     * Start buying a credit pack (201). Mount Stripe Embedded Checkout with the
+     * returned client_secret/publishable_key, then call reconcileTopup() until the
+     * status is paid, failed or canceled. Reuse the same idempotency_key on retry.
+     * Player JWT on the Glitch frontend only; never from game code.
+     */
+    static createTopup(data: CreditsTopupInput, options?: CreditsRequestOptions): AxiosPromise<Response<CreditsCreatedTopup>>;
+    /** One of the player's top-ups. Player JWT only; never from game code. */
+    static topup(topup_id: string, options?: CreditsRequestOptions): AxiosPromise<Response<{
+        topup: CreditsTopup;
+    }>>;
+    /** Ask the server to check the payment after embedded checkout completes. Never creates another charge. Player JWT only. */
+    static reconcileTopup(topup_id: string, options?: CreditsRequestOptions): AxiosPromise<Response<{
+        topup: CreditsTopup;
+    }>>;
+    /** Player asks Glitch support to review a refund (201). Only Glitch support/finance can execute it; developers cannot refund top-ups. */
+    static requestRefund(data: CreditsRefundRequestInput, options?: CreditsRequestOptions): AxiosPromise<Response<{
+        id: string;
+        status: 'requested';
+    }>>;
+    /** Sandbox only, title administrators only: add 1–10000 test credits to your own sandbox wallet (201). */
+    static sandboxGrant(data: {
+        credits: number;
+    }, options?: CreditsRequestOptions): AxiosPromise<Response<{
+        wallet: CreditsWallet;
+    }>>;
+    private static call;
 }
 
 /** A one-time notification, never a receipt or authorization to grant goods. */
@@ -14615,6 +14943,7 @@ declare class Glitch {
         Microtransactions: typeof Microtransactions;
         Preorders: typeof Preorders;
         Discounts: typeof Discounts;
+        Credits: typeof Credits;
     };
     static util: {
         Requests: typeof Requests;
@@ -14716,4 +15045,4 @@ declare class Glitch {
     };
 }
 
-export { AZURE_MAX_PARTS, type AegisInstallValidation, type AegisLicenseDetail, type AegisLicenseType, DIRECT_UPLOAD_CAPABILITIES, DIRECT_UPLOAD_CAPABILITIES_HEADER, type DirectUploadProvider, type DirectUploadTarget, type DiscountEligibility, type DiscountEmailAudience, type DiscountEmailStatus, type DiscountInput, type DiscountOverview, type DiscountRequestOptions, type DiscountState, type FestivalApplicationInput, type FestivalApplicationState, type FestivalConversation, type FestivalMediaUpload, type FestivalNetworkingFilters, type FestivalNetworkingProfile, type FestivalNetworkingResponse, type FestivalNetworkingSettings, type FestivalPost, type FestivalPostInput, type FestivalPostKind, type FestivalPostState, type FestivalPreferences, type FestivalReportInput, type FestivalRequestOptions, type FestivalWorkType, type GameAccessPolicy, type GameDiscount, type GameMonetizationSettings, type GamePurchaseType, type HostedPreorderCatalog, type HostedPreorderPaymentState, type HostedPreorderRestoreInput, type HostedPreorderSession, type HostedPreorderSessionInput, type MicrotransactionAbility, type MicrotransactionBranding, type MicrotransactionBridge, type MicrotransactionBridgeOptions, type MicrotransactionCapabilities, type MicrotransactionCatalog, type MicrotransactionCatalogFilter, type MicrotransactionCheckoutInput, type MicrotransactionCheckoutResult, type MicrotransactionCheckoutSession, type MicrotransactionCheckoutSessionInput, type MicrotransactionConsumeInput, type MicrotransactionCreatedCheckoutSession, type MicrotransactionCurrency, type MicrotransactionDelivery, type MicrotransactionDeliveryListFilters, type MicrotransactionDeliveryResult, type MicrotransactionDeliverySettings, type MicrotransactionDeliverySettingsInput, type MicrotransactionDeliveryStatus, type MicrotransactionEarnings, type MicrotransactionEntitlement, type MicrotransactionEnvironment, type MicrotransactionEnvironmentFilter, type MicrotransactionError, type MicrotransactionErrorCode, type MicrotransactionFramePolicy, type MicrotransactionFulfillmentStatus, type MicrotransactionGrant, type MicrotransactionGrantUsage, type MicrotransactionGrantUsageStatus, type MicrotransactionHandoff, type MicrotransactionHandoffClaim, type MicrotransactionHandoffClaimInput, type MicrotransactionLegacyConfirmation, type MicrotransactionManagementListFilters, type MicrotransactionMedia, type MicrotransactionMyPurchases, type MicrotransactionMyPurchasesFilters, type MicrotransactionOperation, type MicrotransactionOperationCapability, type MicrotransactionOrder, type MicrotransactionOrderDetail, type MicrotransactionOrderListFilters, type MicrotransactionOverlay, type MicrotransactionOverlayOptions, type MicrotransactionPaymentStatus, type MicrotransactionPayout, type MicrotransactionPayoutListFilters, type MicrotransactionPayoutStatus, type MicrotransactionPlayerPurchase, type MicrotransactionPrice, type MicrotransactionProduct, type MicrotransactionProductInput, type MicrotransactionProductListFilters, type MicrotransactionProductStatus, type MicrotransactionProductType, type MicrotransactionProvider, type MicrotransactionProviderConfiguration, type MicrotransactionProviderInput, type MicrotransactionProviderName, type MicrotransactionProviderOnboarding, type MicrotransactionProviderOnboardingInput, type MicrotransactionProviderSku, type MicrotransactionPurchaseInput, type MicrotransactionPurchaseMessage, type MicrotransactionPurchasePagination, type MicrotransactionQuote, type MicrotransactionReadiness, type MicrotransactionReadyMessage, type MicrotransactionRefund, type MicrotransactionRefundInput, type MicrotransactionRefundListFilters, type MicrotransactionRefundRecord, type MicrotransactionRefundRequest, type MicrotransactionRefundStatus, type MicrotransactionRelatedListFilters, type MicrotransactionRequestOptions, type MicrotransactionResponse, type MicrotransactionRestoreBridgeOptions, type MicrotransactionSessionOptions, type MicrotransactionSettings, type MicrotransactionSettingsInput, type MicrotransactionTaxCollection, type MicrotransactionVerifiedSession, type MultipartUploadInit, type PreorderAdminOrderAction, type PreorderAdminOrderFilters, type PreorderCatalog, type PreorderDerivedState, type PreorderFulfillmentStatus, type PreorderFulfillmentType, type PreorderInventory, type PreorderOffer, type PreorderOfferInput, type PreorderOfferStatus, type PreorderOrder, type PreorderPaymentStatus, type PreorderPrice, type PreorderPurchaseInput, type PreorderReadiness, type PreorderReadinessIssue, type PreorderRequestOptions, type PreorderSettings, type PublicGameDiscount, S3_MAX_PARTS, createMicrotransactionBridge, createMicrotransactionNonce, createMicrotransactionRestoreBridge, Glitch as default, directUploadHeaders, isAzureMultipart, multipartCompleteParts, openMicrotransactionOverlay, openMicrotransactionRestoreOverlay, planMultipartUpload, putToDirectUploadUrl, withUploadCapabilities };
+export { AZURE_MAX_PARTS, type AegisInstallValidation, type AegisLicenseDetail, type AegisLicenseType, type CreditsCreatedTopup, type CreditsEnvironment, type CreditsLimits, type CreditsPack, type CreditsPagination, type CreditsRefundRequestInput, type CreditsRequestOptions, type CreditsTopup, type CreditsTopupErrorCode, type CreditsTopupInput, type CreditsTopupStatus, type CreditsTransaction, type CreditsTransactionType, type CreditsWallet, type CreditsWalletStatus, DIRECT_UPLOAD_CAPABILITIES, DIRECT_UPLOAD_CAPABILITIES_HEADER, type DirectUploadProvider, type DirectUploadTarget, type DiscountEligibility, type DiscountEmailAudience, type DiscountEmailStatus, type DiscountInput, type DiscountOverview, type DiscountRequestOptions, type DiscountState, type FestivalApplicationInput, type FestivalApplicationState, type FestivalConversation, type FestivalMediaUpload, type FestivalNetworkingFilters, type FestivalNetworkingProfile, type FestivalNetworkingResponse, type FestivalNetworkingSettings, type FestivalPost, type FestivalPostInput, type FestivalPostKind, type FestivalPostState, type FestivalPreferences, type FestivalReportInput, type FestivalRequestOptions, type FestivalWorkType, type GameAccessPolicy, type GameDiscount, type GameMonetizationSettings, type GamePurchaseType, type HostedPreorderCatalog, type HostedPreorderPaymentState, type HostedPreorderRestoreInput, type HostedPreorderSession, type HostedPreorderSessionInput, type MicrotransactionAbility, type MicrotransactionBranding, type MicrotransactionBridge, type MicrotransactionBridgeOptions, type MicrotransactionCapabilities, type MicrotransactionCatalog, type MicrotransactionCatalogFilter, type MicrotransactionCheckoutCredits, type MicrotransactionCheckoutInput, type MicrotransactionCheckoutResult, type MicrotransactionCheckoutSession, type MicrotransactionCheckoutSessionInput, type MicrotransactionConsumeInput, type MicrotransactionCreatedCheckoutSession, type MicrotransactionCreditsEarnings, type MicrotransactionCreditsEarningsCurrency, type MicrotransactionCreditsErrorCode, type MicrotransactionCreditsSettingsInfo, type MicrotransactionCreditsUnavailableReason, type MicrotransactionCurrency, type MicrotransactionDelivery, type MicrotransactionDeliveryListFilters, type MicrotransactionDeliveryResult, type MicrotransactionDeliverySettings, type MicrotransactionDeliverySettingsInput, type MicrotransactionDeliveryStatus, type MicrotransactionDistributionChannel, type MicrotransactionEarnings, type MicrotransactionEntitlement, type MicrotransactionEnvironment, type MicrotransactionEnvironmentFilter, type MicrotransactionError, type MicrotransactionErrorCode, type MicrotransactionFramePolicy, type MicrotransactionFulfillmentStatus, type MicrotransactionGrant, type MicrotransactionGrantUsage, type MicrotransactionGrantUsageStatus, type MicrotransactionHandoff, type MicrotransactionHandoffClaim, type MicrotransactionHandoffClaimInput, type MicrotransactionInsufficientCreditsError, type MicrotransactionLegacyConfirmation, type MicrotransactionManagementListFilters, type MicrotransactionMedia, type MicrotransactionMyPurchases, type MicrotransactionMyPurchasesFilters, type MicrotransactionOperation, type MicrotransactionOperationCapability, type MicrotransactionOrder, type MicrotransactionOrderDetail, type MicrotransactionOrderListFilters, type MicrotransactionOverlay, type MicrotransactionOverlayOptions, type MicrotransactionPaymentMethod, type MicrotransactionPaymentStatus, type MicrotransactionPayout, type MicrotransactionPayoutListFilters, type MicrotransactionPayoutStatus, type MicrotransactionPlayerPurchase, type MicrotransactionPrice, type MicrotransactionProduct, type MicrotransactionProductInput, type MicrotransactionProductListFilters, type MicrotransactionProductStatus, type MicrotransactionProductType, type MicrotransactionProvider, type MicrotransactionProviderConfiguration, type MicrotransactionProviderInput, type MicrotransactionProviderName, type MicrotransactionProviderOnboarding, type MicrotransactionProviderOnboardingInput, type MicrotransactionProviderSku, type MicrotransactionPurchaseInput, type MicrotransactionPurchaseMessage, type MicrotransactionPurchasePagination, type MicrotransactionQuote, type MicrotransactionReadiness, type MicrotransactionReadyMessage, type MicrotransactionRefund, type MicrotransactionRefundInput, type MicrotransactionRefundListFilters, type MicrotransactionRefundRecord, type MicrotransactionRefundRequest, type MicrotransactionRefundStatus, type MicrotransactionRelatedListFilters, type MicrotransactionRequestOptions, type MicrotransactionResponse, type MicrotransactionRestoreBridgeOptions, type MicrotransactionSessionOptions, type MicrotransactionSettings, type MicrotransactionSettingsInput, type MicrotransactionTaxCollection, type MicrotransactionVerifiedSession, type MultipartUploadInit, type PreorderAdminOrderAction, type PreorderAdminOrderFilters, type PreorderCatalog, type PreorderDerivedState, type PreorderFulfillmentStatus, type PreorderFulfillmentType, type PreorderInventory, type PreorderOffer, type PreorderOfferInput, type PreorderOfferStatus, type PreorderOrder, type PreorderPaymentStatus, type PreorderPrice, type PreorderPurchaseInput, type PreorderReadiness, type PreorderReadinessIssue, type PreorderRequestOptions, type PreorderSettings, type PublicGameDiscount, S3_MAX_PARTS, createMicrotransactionBridge, createMicrotransactionNonce, createMicrotransactionRestoreBridge, Glitch as default, directUploadHeaders, isAzureMultipart, multipartCompleteParts, openMicrotransactionOverlay, openMicrotransactionRestoreOverlay, planMultipartUpload, putToDirectUploadUrl, withUploadCapabilities };

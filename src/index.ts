@@ -64,9 +64,11 @@ import {GameDesign} from './api';
 import {Microtransactions} from './api';
 import {Preorders} from './api';
 import {Discounts} from './api';
+import {Credits} from './api';
 export * from './api/Microtransactions';
 export * from './api/Preorders';
 export * from './api/Discounts';
+export * from './api/Credits';
 export * from './util/MicrotransactionBridge';
 export * from './util/MicrotransactionOverlay';
 export * from './util/DirectUpload';
@@ -162,6 +164,7 @@ class Glitch {
         Microtransactions: Microtransactions,
         Preorders: Preorders,
         Discounts: Discounts,
+        Credits: Credits,
     }
 
     public static util = {

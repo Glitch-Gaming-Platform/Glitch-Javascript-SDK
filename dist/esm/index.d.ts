@@ -60,9 +60,11 @@ import { GameDesign } from './api';
 import { Microtransactions } from './api';
 import { Preorders } from './api';
 import { Discounts } from './api';
+import { Credits } from './api';
 export * from './api/Microtransactions';
 export * from './api/Preorders';
 export * from './api/Discounts';
+export * from './api/Credits';
 export * from './util/MicrotransactionBridge';
 export * from './util/MicrotransactionOverlay';
 export * from './util/DirectUpload';
@@ -145,6 +147,7 @@ declare class Glitch {
         Microtransactions: typeof Microtransactions;
         Preorders: typeof Preorders;
         Discounts: typeof Discounts;
+        Credits: typeof Credits;
     };
     static util: {
         Requests: typeof Requests;

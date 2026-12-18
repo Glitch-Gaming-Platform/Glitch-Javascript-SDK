@@ -722,6 +722,58 @@ works only after a successful claim. The older JWT-only `restoreHandoff` and
 receipt-pinned `createMicrotransactionRestoreBridge` are specialized trusted
 hosted-account flows, not the default anonymous-game recovery path.
 
+## Glitch Credits
+
+Glitch Credits are a wallet on the player's Glitch account that works across
+every Glitch game. Players buy credit packs on Glitch and spend them on in-game
+items through the same Glitch-hosted checkout your game already opens.
+
+- **No game integration changes.** Keep calling `createCheckoutSession` and the
+  overlay/handoff flow. The hosted page offers credits next to card payment when
+  the product accepts them; the order, fulfillment, server delivery and handoff
+  are the same as a card purchase.
+- **The balance is never exposed to games.** No catalog, session, order, claim or
+  delivery response gives a game the player's balance, and there is no
+  game-callable spend method. Credits are spent only when the player confirms the
+  purchase on the Glitch-hosted page. `Glitch.api.Credits` (wallet, packs,
+  top-ups, ledger) is for the Glitch frontend's own use with the player's Glitch
+  account JWT; never call it from game code or ship that JWT in a game.
+- **Denomination:** 100 credits = US$1. A product's `credit_price` is derived
+  from its USD price (USD 4.99 = 499 credits, rounded up) unless you set an
+  override. Products with no USD price and no override, or priced below 50
+  credits, do not accept credits. While a sale runs, `discount.credit_price` is
+  the sale credit price.
+- **Opt out per game:** `updateSettings(titleId, { accept_glitch_credits: false })`
+  (default `true`). `settings()` also returns
+  `credits: { credits_per_usd, minimum_credit_price, live_enabled }`.
+- **Override a product's credit price:** `updateProduct(titleId, productId,
+  { credit_price: 400 })` (integer 50–100000; `null` returns to the derived price).
+  Product responses include `credit_price` (effective), `credit_price_override`
+  and `accepts_credits`.
+- **Catalog:** public products include `credit_price` and `accepts_credits`.
+  Pass the optional `distribution_channel` (`web`, `steam`, `itch`,
+  `ios_app_store`, `google_play`, ...) to `catalog()`; mobile app-store channels
+  never show credit prices.
+- **Orders and delivery:** credit-paid orders appear in `listOrders`/`getOrder`
+  with `provider: 'glitch_credits'`, `payment_method: 'glitch_credits'` and
+  `credits_spent`. Server-fulfillment delivery payloads include
+  `payment_method: 'glitch_credits' | 'card' | 'xsolla'`. Fulfil them exactly like
+  card orders.
+- **Revenue:** `creditsEarnings(titleId, { environment })` (commerce:finance)
+  returns per-currency gross, commission, holds, releases, reversals and payout
+  sweeps for credit-paid orders. Refunding a credit-paid order returns the
+  credits to the player's wallet. Credit top-ups themselves are refunded only by
+  Glitch support, never by developers.
+- **Testing:** in sandbox, a title administrator can add test credits to their
+  own sandbox wallet from the Glitch wallet page (`Credits.sandboxGrant`), then
+  buy a sandbox product with credits on the hosted checkout.
+
+The hosted page (not games) pays with `checkout(titleId, sessionId,
+{ idempotency_key, accept_terms: true, payment_method: 'glitch_credits',
+confirm_credit_price }, { checkoutToken })`. The backend refuses this body unless
+it comes from the Glitch frontend origin with the player's JWT
+(`403 credits_confirmation_required`).
+
 ## Gameplay, refunds and failures
 
 - Use server entitlements, not mutable cloud saves. `consume` atomically spends
@@ -757,3 +809,10 @@ executes directly without confirmation/proposal/approval workflows. Permissions,
 actual provider facts and the last-revenue-model/financial invariants remain enforced.
 Developer MCP read tools do not impersonate players. The self-only runtime purchase
 history API is documented for game code, not exposed as an arbitrary-player MCP tool.
+
+Glitch Credits operations: `credits.settings.get`, `credits.settings.update`
+(`{ accept_glitch_credits, confirm: true }`), `products.credit_price.set`
+(`{ product_id, credit_price, confirm: true }`) and `credits.earnings.get`
+(`{ environment }`). The two updates report `requires_confirmation: true`: without
+`confirm: true` in `arguments` they return `409 confirmation_required` with a
+preview to show the developer first. No MCP operation reads a player's balance.

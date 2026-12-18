@@ -25,6 +25,7 @@ class MicrotransactionsRoute {
     reconcileRefund: { url: '/titles/{title_id}/microtransactions/refunds/{refund_id}/reconcile', method: HTTP_METHODS.POST },
     payouts: { url: '/titles/{title_id}/microtransactions/payouts', method: HTTP_METHODS.GET },
     earnings: { url: '/titles/{title_id}/microtransactions/earnings', method: HTTP_METHODS.GET },
+    creditsEarnings: { url: '/titles/{title_id}/microtransactions/credits/earnings', method: HTTP_METHODS.GET },
     orders: { url: '/titles/{title_id}/microtransactions/orders', method: HTTP_METHODS.GET },
     order: { url: '/titles/{title_id}/microtransactions/orders/{order_id}', method: HTTP_METHODS.GET },
     reconcileOrder: { url: '/titles/{title_id}/microtransactions/orders/{order_id}/reconcile', method: HTTP_METHODS.POST },

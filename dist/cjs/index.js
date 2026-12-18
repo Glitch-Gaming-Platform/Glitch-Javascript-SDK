@@ -17348,18 +17348,13 @@ function requireNode () {
  * treat as a browser.
  */
 
-var hasRequiredSrc;
-
-function requireSrc () {
-	if (hasRequiredSrc) return src$1.exports;
-	hasRequiredSrc = 1;
-	if (typeof process === 'undefined' || process.type === 'renderer' || process.browser === true || process.__nwjs) {
-		src$1.exports = requireBrowser();
-	} else {
-		src$1.exports = requireNode();
-	}
-	return src$1.exports;
+if (typeof process === 'undefined' || process.type === 'renderer' || process.browser === true || process.__nwjs) {
+	src$1.exports = requireBrowser();
+} else {
+	src$1.exports = requireNode();
 }
+
+var srcExports = src$1.exports;
 
 var promisify$1 = {};
 
@@ -17384,7 +17379,7 @@ var __importDefault$3 = (commonjsGlobal && commonjsGlobal.__importDefault) || fu
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 const events_1 = require$$0$3;
-const debug_1$3 = __importDefault$3(requireSrc());
+const debug_1$3 = __importDefault$3(srcExports);
 const promisify_1 = __importDefault$3(promisify$1);
 const debug$4 = debug_1$3.default('agent-base');
 function isAgent(v) {
@@ -17588,7 +17583,7 @@ var __importDefault$2 = (commonjsGlobal && commonjsGlobal.__importDefault) || fu
     return (mod && mod.__esModule) ? mod : { "default": mod };
 };
 Object.defineProperty(parseProxyResponse$1, "__esModule", { value: true });
-const debug_1$2 = __importDefault$2(requireSrc());
+const debug_1$2 = __importDefault$2(srcExports);
 const debug$3 = debug_1$2.default('https-proxy-agent:parse-proxy-response');
 function parseProxyResponse(socket) {
     return new Promise((resolve, reject) => {
@@ -17666,7 +17661,7 @@ const net_1 = __importDefault$1(require$$0$4);
 const tls_1 = __importDefault$1(require$$1$2);
 const url_1 = __importDefault$1(require$$5);
 const assert_1 = __importDefault$1(require$$3);
-const debug_1$1 = __importDefault$1(requireSrc());
+const debug_1$1 = __importDefault$1(srcExports);
 const agent_base_1 = src;
 const parse_proxy_response_1 = __importDefault$1(parseProxyResponse$1);
 const debug$2 = debug_1$1.default('https-proxy-agent:agent');
@@ -17849,7 +17844,7 @@ var debug_1 = function () {
   if (!debug$1) {
     try {
       /* eslint global-require: off */
-      debug$1 = requireSrc()("follow-redirects");
+      debug$1 = srcExports("follow-redirects");
     }
     catch (error) { /* */ }
     if (typeof debug$1 !== "function") {
@@ -41274,6 +41269,7 @@ var MicrotransactionsRoute = /** @class */ (function () {
         reconcileRefund: { url: '/titles/{title_id}/microtransactions/refunds/{refund_id}/reconcile', method: HTTP_METHODS.POST },
         payouts: { url: '/titles/{title_id}/microtransactions/payouts', method: HTTP_METHODS.GET },
         earnings: { url: '/titles/{title_id}/microtransactions/earnings', method: HTTP_METHODS.GET },
+        creditsEarnings: { url: '/titles/{title_id}/microtransactions/credits/earnings', method: HTTP_METHODS.GET },
         orders: { url: '/titles/{title_id}/microtransactions/orders', method: HTTP_METHODS.GET },
         order: { url: '/titles/{title_id}/microtransactions/orders/{order_id}', method: HTTP_METHODS.GET },
         reconcileOrder: { url: '/titles/{title_id}/microtransactions/orders/{order_id}/reconcile', method: HTTP_METHODS.POST },
@@ -41378,6 +41374,12 @@ var Microtransactions = /** @class */ (function () {
     Microtransactions.listPayouts = function (title_id, params, options) { return this.call('payouts', title_id, undefined, {}, params, options); };
     /** Admin read of separate-currency balances; pending is not withdrawable revenue. */
     Microtransactions.earnings = function (title_id, params, options) { return this.call('earnings', title_id, undefined, {}, params, options); };
+    /**
+     * Glitch Credits revenue for this title (commerce:finance): per-currency gross,
+     * commission, holds, releases, reversals and payout sweeps. Credit-paid orders
+     * also appear in listOrders with payment_method 'glitch_credits'.
+     */
+    Microtransactions.creditsEarnings = function (title_id, params, options) { return this.call('creditsEarnings', title_id, undefined, {}, params, options); };
     /** Admin paginated redacted orders. Page 1–10000/per_page 1–100 (default 25); own-player history is separate. */
     Microtransactions.listOrders = function (title_id, params, options) { return this.call('orders', title_id, undefined, {}, params, options); };
     /** Owner JWT/scoped player token or title admin. An arbitrary order UUID grants no access. */
@@ -41411,7 +41413,11 @@ var Microtransactions = /** @class */ (function () {
     Microtransactions.getFramePolicy = function (title_id, options) { return this.call('framePolicy', title_id, undefined, {}, undefined, options); };
     /** Bind once to the existing authenticated account. Cannot reassign another player's purchase. */
     Microtransactions.authenticateCheckoutSession = function (title_id, session_id, options) { return this.call('authenticateCheckoutSession', title_id, {}, { session_id: session_id }, undefined, options); };
-    /** Bound-user JWT + session capability. Reuse the idempotency key after a network timeout. */
+    /**
+     * Bound-user JWT + session capability. Reuse the idempotency key after a network timeout.
+     * payment_method 'glitch_credits' / confirm_credit_price are for the Glitch-hosted
+     * checkout page only (explicit player confirmation); the backend refuses them elsewhere.
+     */
     Microtransactions.checkout = function (title_id, session_id, data, options) { return this.call('checkout', title_id, data, { session_id: session_id }, undefined, options); };
     /** Query original provider; never creates another charge. Pending/unknown remains non-terminal. */
     Microtransactions.reconcileCheckoutSession = function (title_id, session_id, options) { return this.call('reconcileCheckout', title_id, {}, { session_id: session_id }, undefined, options); };
@@ -41695,6 +41701,92 @@ var Discounts = /** @class */ (function () {
         return Requests.processRoute(DiscountsRoute.routes.previewEmail, data, { title_id: title_id }, undefined, options);
     };
     return Discounts;
+}());
+
+/**
+ * Glitch Credits player-wallet routes (user JWT only). There is deliberately no
+ * spend/debit route: credits are spent only through the Glitch-hosted checkout.
+ */
+var CreditsRoute = /** @class */ (function () {
+    function CreditsRoute() {
+    }
+    CreditsRoute.routes = {
+        wallet: { url: '/credits/wallet', method: HTTP_METHODS.GET },
+        packs: { url: '/credits/packs', method: HTTP_METHODS.GET },
+        transactions: { url: '/credits/transactions', method: HTTP_METHODS.GET },
+        topups: { url: '/credits/topups', method: HTTP_METHODS.GET },
+        createTopup: { url: '/credits/topups', method: HTTP_METHODS.POST },
+        topup: { url: '/credits/topups/{topup_id}', method: HTTP_METHODS.GET },
+        reconcileTopup: { url: '/credits/topups/{topup_id}/reconcile', method: HTTP_METHODS.POST },
+        requestRefund: { url: '/credits/refund-requests', method: HTTP_METHODS.POST },
+        sandboxGrant: { url: '/credits/sandbox-grants', method: HTTP_METHODS.POST },
+    };
+    return CreditsRoute;
+}());
+
+var Credits = /** @class */ (function () {
+    function Credits() {
+    }
+    /** The signed-in player's wallet: balance, debt, status, packs (for `currency`, default USD) and limits. Player JWT only; never from game code. */
+    Credits.wallet = function (params, options) {
+        return Credits.call('wallet', undefined, {}, params, options);
+    };
+    /** Top-up packs priced in a currency. Player JWT only; never from game code. */
+    Credits.packs = function (params, options) {
+        return Credits.call('packs', undefined, {}, params, options);
+    };
+    /** The player's own credit ledger, newest first. Player JWT only; never from game code. */
+    Credits.transactions = function (params, options) {
+        return Credits.call('transactions', undefined, {}, params, options);
+    };
+    /** The player's top-ups. Player JWT only; never from game code. */
+    Credits.topups = function (params, options) {
+        return Credits.call('topups', undefined, {}, params, options);
+    };
+    /**
+     * Start buying a credit pack (201). Mount Stripe Embedded Checkout with the
+     * returned client_secret/publishable_key, then call reconcileTopup() until the
+     * status is paid, failed or canceled. Reuse the same idempotency_key on retry.
+     * Player JWT on the Glitch frontend only; never from game code.
+     */
+    Credits.createTopup = function (data, options) {
+        if (typeof (data === null || data === void 0 ? void 0 : data.idempotency_key) !== 'string' || data.idempotency_key.length < 16 || data.idempotency_key.length > 128) {
+            throw new Error('A stable 16–128 character top-up idempotency_key is required. Reuse it on retry.');
+        }
+        return Credits.call('createTopup', data, {}, undefined, options);
+    };
+    /** One of the player's top-ups. Player JWT only; never from game code. */
+    Credits.topup = function (topup_id, options) {
+        return Credits.call('topup', undefined, { topup_id: topup_id }, undefined, options);
+    };
+    /** Ask the server to check the payment after embedded checkout completes. Never creates another charge. Player JWT only. */
+    Credits.reconcileTopup = function (topup_id, options) {
+        return Credits.call('reconcileTopup', {}, { topup_id: topup_id }, undefined, options);
+    };
+    /** Player asks Glitch support to review a refund (201). Only Glitch support/finance can execute it; developers cannot refund top-ups. */
+    Credits.requestRefund = function (data, options) {
+        return Credits.call('requestRefund', data, {}, undefined, options);
+    };
+    /** Sandbox only, title administrators only: add 1–10000 test credits to your own sandbox wallet (201). */
+    Credits.sandboxGrant = function (data, options) {
+        return Credits.call('sandboxGrant', data, {}, undefined, options);
+    };
+    Credits.call = function (route, data, ids, params, options) {
+        if (ids === void 0) { ids = {}; }
+        var replacements = {};
+        for (var _i = 0, _a = Object.entries(ids); _i < _a.length; _i++) {
+            var _b = _a[_i], key = _b[0], value = _b[1];
+            if (!value || !/^[A-Za-z0-9_.:-]+$/.test(value) || value === '.' || value === '..')
+                throw new Error("Invalid credits route identifier: ".concat(key));
+            replacements[key] = encodeURIComponent(value);
+        }
+        return Requests.processRoute(CreditsRoute.routes[route], data, replacements, params, {
+            signal: options === null || options === void 0 ? void 0 : options.signal, timeout: options === null || options === void 0 ? void 0 : options.timeout,
+            // The wallet belongs to the authenticated player, not a community.
+            excludeCommunityContext: true,
+        });
+    };
+    return Credits;
 }());
 
 /** Generate a 256-bit browser nonce. Fails closed without secure Web Crypto. */
@@ -50461,6 +50553,7 @@ var Glitch = /** @class */ (function () {
         Microtransactions: Microtransactions,
         Preorders: Preorders,
         Discounts: Discounts,
+        Credits: Credits,
     };
     Glitch.util = {
         Requests: Requests,
