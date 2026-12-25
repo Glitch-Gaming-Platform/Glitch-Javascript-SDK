@@ -82,6 +82,12 @@ supports the player flow; SDK4 management is separate. The guide documents exact
 hosted HTTPS versus local/testing origins, optional integration evidence, the
 published-version compatibility tests and the SDK 4.0.1 follow-up.
 
+**YouTube playlists** (SDK 5.5.0): `Glitch.api.Scheduler.getYouTubePlaylists`,
+`createYouTubePlaylist`, `addVideoToYouTubePlaylists` and `featureYouTubePlaylist` manage
+the playlists of a scheduler's connected channel. Pass `youtube_playlist_ids` and
+`youtube_privacy_status` to `SocialPosts.create`, `SocialPosts.update` or
+`Scheduler.createUpdate` to publish a video straight into playlists.
+
 **Glitch Credits** (SDK 5.4.0): players can pay on the Glitch-hosted checkout with
 a cross-game Glitch Credits wallet (100 credits = US$1). Games need no integration
 changes and never see a player's balance; there is no game-callable spend method.

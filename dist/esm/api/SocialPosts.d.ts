@@ -10,9 +10,13 @@ declare class SocialPosts {
      */
     static list<T>(params?: Record<string, any>): AxiosPromise<Response<T>>;
     /**
-     * Give a tip to another user
+     * Create a social media post.
      *
-     * @see https://api.glitch.fun/api/documentation#/Authentication%20Route/authLogin
+     * media_id attaches one media item. For YouTube posts, youtube_playlist_ids (ids from
+     * Scheduler.getYouTubePlaylists) adds the video to playlists once it is published, and
+     * youtube_privacy_status is public, unlisted or private.
+     *
+     * @see https://api.glitch.fun/api/documentation#/Social%20Media%20Posts/storeSocialMediaPost
      *
      * @returns A promise
      */

@@ -35,6 +35,12 @@ class SchedulerRoute {
         clearRedditAuth: { url: '/schedulers/{scheduler_id}/clearRedditAuth', method: HTTP_METHODS.DELETE },
         clearRedditAdsAuth: { url: '/schedulers/{scheduler_id}/clearRedditAdsAuth', method: HTTP_METHODS.DELETE },
         clearYouTubeAuth: { url: '/schedulers/{scheduler_id}/clearYouTubeAuth', method: HTTP_METHODS.DELETE },
+
+        // YouTube playlists of the connected channel
+        getYouTubePlaylists: { url: '/schedulers/{scheduler_id}/youtube/playlists', method: HTTP_METHODS.GET },
+        createYouTubePlaylist: { url: '/schedulers/{scheduler_id}/youtube/playlists', method: HTTP_METHODS.POST },
+        addVideoToYouTubePlaylists: { url: '/schedulers/{scheduler_id}/youtube/playlists/videos', method: HTTP_METHODS.POST },
+        featureYouTubePlaylist: { url: '/schedulers/{scheduler_id}/youtube/playlists/{playlist_id}/feature', method: HTTP_METHODS.POST },
         clearPatreonAuth: { url: '/schedulers/{scheduler_id}/clearPatreonAuth', method: HTTP_METHODS.DELETE },
         clearPinterestAuth: { url: '/schedulers/{scheduler_id}/clearPinterestAuth', method: HTTP_METHODS.DELETE },
         clearSteamAuth: { url: '/schedulers/{scheduler_id}/clearSteamAuth', method: HTTP_METHODS.DELETE },

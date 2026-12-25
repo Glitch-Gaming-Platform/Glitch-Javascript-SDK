@@ -11759,9 +11759,13 @@ class SocialPosts {
         return Requests.processRoute(SocialPostsRoute.routes.getPosts, undefined, undefined, params);
     }
     /**
-     * Give a tip to another user
+     * Create a social media post.
      *
-     * @see https://api.glitch.fun/api/documentation#/Authentication%20Route/authLogin
+     * media_id attaches one media item. For YouTube posts, youtube_playlist_ids (ids from
+     * Scheduler.getYouTubePlaylists) adds the video to playlists once it is published, and
+     * youtube_privacy_status is public, unlisted or private.
+     *
+     * @see https://api.glitch.fun/api/documentation#/Social%20Media%20Posts/storeSocialMediaPost
      *
      * @returns A promise
      */
@@ -16787,6 +16791,11 @@ SchedulerRoute.routes = {
     clearRedditAuth: { url: '/schedulers/{scheduler_id}/clearRedditAuth', method: HTTP_METHODS.DELETE },
     clearRedditAdsAuth: { url: '/schedulers/{scheduler_id}/clearRedditAdsAuth', method: HTTP_METHODS.DELETE },
     clearYouTubeAuth: { url: '/schedulers/{scheduler_id}/clearYouTubeAuth', method: HTTP_METHODS.DELETE },
+    // YouTube playlists of the connected channel
+    getYouTubePlaylists: { url: '/schedulers/{scheduler_id}/youtube/playlists', method: HTTP_METHODS.GET },
+    createYouTubePlaylist: { url: '/schedulers/{scheduler_id}/youtube/playlists', method: HTTP_METHODS.POST },
+    addVideoToYouTubePlaylists: { url: '/schedulers/{scheduler_id}/youtube/playlists/videos', method: HTTP_METHODS.POST },
+    featureYouTubePlaylist: { url: '/schedulers/{scheduler_id}/youtube/playlists/{playlist_id}/feature', method: HTTP_METHODS.POST },
     clearPatreonAuth: { url: '/schedulers/{scheduler_id}/clearPatreonAuth', method: HTTP_METHODS.DELETE },
     clearPinterestAuth: { url: '/schedulers/{scheduler_id}/clearPinterestAuth', method: HTTP_METHODS.DELETE },
     clearSteamAuth: { url: '/schedulers/{scheduler_id}/clearSteamAuth', method: HTTP_METHODS.DELETE },
@@ -17198,6 +17207,57 @@ class Scheduler {
      */
     static clearYouTubeAuth(scheduler_id, params) {
         return Requests.processRoute(SchedulerRoute.routes.clearYouTubeAuth, {}, { scheduler_id }, params);
+    }
+    /**
+     * List the playlists of the YouTube channel connected to a scheduler. Use their ids as
+     * youtube_playlist_ids when creating a post or title update.
+     *
+     * @param scheduler_id The ID of the promotion schedule.
+     * @param params q filters by title; refresh reads YouTube again instead of the short cache.
+     *
+     * @returns promise
+     */
+    static getYouTubePlaylists(scheduler_id, params) {
+        return Requests.processRoute(SchedulerRoute.routes.getYouTubePlaylists, undefined, { scheduler_id }, params);
+    }
+    /**
+     * Create a playlist on the connected YouTube channel. When the channel already has one with
+     * this title, that playlist is returned with created: false.
+     *
+     * @param scheduler_id The ID of the promotion schedule.
+     * @param data The playlist. privacy_status defaults to public.
+     *
+     * @returns promise
+     */
+    static createYouTubePlaylist(scheduler_id, data, params) {
+        return Requests.processRoute(SchedulerRoute.routes.createYouTubePlaylist, data, { scheduler_id }, params);
+    }
+    /**
+     * Add an already published video to playlists. Pass post_id (a published YouTube post of this
+     * scheduler) or video_id (a YouTube id or link). With post_id and no playlist_ids, the playlists
+     * that failed when the post was published are tried again.
+     *
+     * For a post that is not published yet, set youtube_playlist_ids on the post instead.
+     *
+     * @param scheduler_id The ID of the promotion schedule.
+     * @param data The video and the playlists.
+     *
+     * @returns promise
+     */
+    static addVideoToYouTubePlaylists(scheduler_id, data, params) {
+        return Requests.processRoute(SchedulerRoute.routes.addVideoToYouTubePlaylists, data, { scheduler_id }, params);
+    }
+    /**
+     * Show a public playlist as a section on the YouTube channel's homepage. Needed once per playlist.
+     *
+     * @param scheduler_id The ID of the promotion schedule.
+     * @param playlist_id The YouTube playlist id.
+     * @param data position: 0 is the top of the homepage; by default the section goes last.
+     *
+     * @returns promise
+     */
+    static featureYouTubePlaylist(scheduler_id, playlist_id, data = {}, params) {
+        return Requests.processRoute(SchedulerRoute.routes.featureYouTubePlaylist, data, { scheduler_id, playlist_id }, params);
     }
     /**
      * Clear Patreon OAuth credentials from a promotion schedule.

@@ -3802,9 +3802,13 @@ declare class SocialPosts {
      */
     static list<T>(params?: Record<string, any>): AxiosPromise<Response<T>>;
     /**
-     * Give a tip to another user
+     * Create a social media post.
      *
-     * @see https://api.glitch.fun/api/documentation#/Authentication%20Route/authLogin
+     * media_id attaches one media item. For YouTube posts, youtube_playlist_ids (ids from
+     * Scheduler.getYouTubePlaylists) adds the video to playlists once it is published, and
+     * youtube_privacy_status is public, unlisted or private.
+     *
+     * @see https://api.glitch.fun/api/documentation#/Social%20Media%20Posts/storeSocialMediaPost
      *
      * @returns A promise
      */
@@ -7782,6 +7786,63 @@ declare class Scheduler {
      * @returns promise
      */
     static clearYouTubeAuth<T>(scheduler_id: string, params?: Record<string, any>): AxiosPromise<Response<T>>;
+    /**
+     * List the playlists of the YouTube channel connected to a scheduler. Use their ids as
+     * youtube_playlist_ids when creating a post or title update.
+     *
+     * @param scheduler_id The ID of the promotion schedule.
+     * @param params q filters by title; refresh reads YouTube again instead of the short cache.
+     *
+     * @returns promise
+     */
+    static getYouTubePlaylists<T>(scheduler_id: string, params?: {
+        q?: string;
+        limit?: number;
+        refresh?: boolean | number;
+    }): AxiosPromise<Response<T>>;
+    /**
+     * Create a playlist on the connected YouTube channel. When the channel already has one with
+     * this title, that playlist is returned with created: false.
+     *
+     * @param scheduler_id The ID of the promotion schedule.
+     * @param data The playlist. privacy_status defaults to public.
+     *
+     * @returns promise
+     */
+    static createYouTubePlaylist<T>(scheduler_id: string, data: {
+        title: string;
+        description?: string;
+        privacy_status?: 'public' | 'unlisted' | 'private';
+    }, params?: Record<string, any>): AxiosPromise<Response<T>>;
+    /**
+     * Add an already published video to playlists. Pass post_id (a published YouTube post of this
+     * scheduler) or video_id (a YouTube id or link). With post_id and no playlist_ids, the playlists
+     * that failed when the post was published are tried again.
+     *
+     * For a post that is not published yet, set youtube_playlist_ids on the post instead.
+     *
+     * @param scheduler_id The ID of the promotion schedule.
+     * @param data The video and the playlists.
+     *
+     * @returns promise
+     */
+    static addVideoToYouTubePlaylists<T>(scheduler_id: string, data: {
+        post_id?: string;
+        video_id?: string;
+        playlist_ids?: string[];
+    }, params?: Record<string, any>): AxiosPromise<Response<T>>;
+    /**
+     * Show a public playlist as a section on the YouTube channel's homepage. Needed once per playlist.
+     *
+     * @param scheduler_id The ID of the promotion schedule.
+     * @param playlist_id The YouTube playlist id.
+     * @param data position: 0 is the top of the homepage; by default the section goes last.
+     *
+     * @returns promise
+     */
+    static featureYouTubePlaylist<T>(scheduler_id: string, playlist_id: string, data?: {
+        position?: number;
+    }, params?: Record<string, any>): AxiosPromise<Response<T>>;
     /**
      * Clear Patreon OAuth credentials from a promotion schedule.
      *

@@ -501,6 +501,61 @@ class Scheduler {
     }
 
     /**
+     * List the playlists of the YouTube channel connected to a scheduler. Use their ids as
+     * youtube_playlist_ids when creating a post or title update.
+     *
+     * @param scheduler_id The ID of the promotion schedule.
+     * @param params q filters by title; refresh reads YouTube again instead of the short cache.
+     *
+     * @returns promise
+     */
+    public static getYouTubePlaylists<T>(scheduler_id: string, params?: { q?: string, limit?: number, refresh?: boolean | number }): AxiosPromise<Response<T>> {
+        return Requests.processRoute(SchedulerRoute.routes.getYouTubePlaylists, undefined, { scheduler_id }, params);
+    }
+
+    /**
+     * Create a playlist on the connected YouTube channel. When the channel already has one with
+     * this title, that playlist is returned with created: false.
+     *
+     * @param scheduler_id The ID of the promotion schedule.
+     * @param data The playlist. privacy_status defaults to public.
+     *
+     * @returns promise
+     */
+    public static createYouTubePlaylist<T>(scheduler_id: string, data: { title: string, description?: string, privacy_status?: 'public' | 'unlisted' | 'private' }, params?: Record<string, any>): AxiosPromise<Response<T>> {
+        return Requests.processRoute(SchedulerRoute.routes.createYouTubePlaylist, data, { scheduler_id }, params);
+    }
+
+    /**
+     * Add an already published video to playlists. Pass post_id (a published YouTube post of this
+     * scheduler) or video_id (a YouTube id or link). With post_id and no playlist_ids, the playlists
+     * that failed when the post was published are tried again.
+     *
+     * For a post that is not published yet, set youtube_playlist_ids on the post instead.
+     *
+     * @param scheduler_id The ID of the promotion schedule.
+     * @param data The video and the playlists.
+     *
+     * @returns promise
+     */
+    public static addVideoToYouTubePlaylists<T>(scheduler_id: string, data: { post_id?: string, video_id?: string, playlist_ids?: string[] }, params?: Record<string, any>): AxiosPromise<Response<T>> {
+        return Requests.processRoute(SchedulerRoute.routes.addVideoToYouTubePlaylists, data, { scheduler_id }, params);
+    }
+
+    /**
+     * Show a public playlist as a section on the YouTube channel's homepage. Needed once per playlist.
+     *
+     * @param scheduler_id The ID of the promotion schedule.
+     * @param playlist_id The YouTube playlist id.
+     * @param data position: 0 is the top of the homepage; by default the section goes last.
+     *
+     * @returns promise
+     */
+    public static featureYouTubePlaylist<T>(scheduler_id: string, playlist_id: string, data: { position?: number } = {}, params?: Record<string, any>): AxiosPromise<Response<T>> {
+        return Requests.processRoute(SchedulerRoute.routes.featureYouTubePlaylist, data, { scheduler_id, playlist_id }, params);
+    }
+
+    /**
      * Clear Patreon OAuth credentials from a promotion schedule.
      *
      * @param scheduler_id The ID of the promotion schedule.
