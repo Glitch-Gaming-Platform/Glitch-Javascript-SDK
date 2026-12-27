@@ -82,6 +82,12 @@ supports the player flow; SDK4 management is separate. The guide documents exact
 hosted HTTPS versus local/testing origins, optional integration evidence, the
 published-version compatibility tests and the SDK 4.0.1 follow-up.
 
+**Random items** (SDK 5.6.0): summons, chests and dice rolls with published odds.
+Glitch picks the rewards on the server. Use
+`Glitch.api.Microtransactions.createCheckoutSession` to sell a `chance` product, or
+`drawChance` to pay with an in-game currency. See the
+[microtransactions guide](guides/microtransactions.md).
+
 **YouTube playlists** (SDK 5.5.0): `Glitch.api.Scheduler.getYouTubePlaylists`,
 `createYouTubePlaylist`, `addVideoToYouTubePlaylists` and `featureYouTubePlaylist` manage
 the playlists of a scheduler's connected channel. Pass `youtube_playlist_ids` and

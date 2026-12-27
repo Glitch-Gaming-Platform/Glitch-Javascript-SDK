@@ -4,7 +4,7 @@ import Requests from '../util/Requests';
 
 export type MicrotransactionEnvironment = 'sandbox' | 'live';
 export type MicrotransactionProviderName = 'stripe' | 'xsolla';
-export type MicrotransactionProductType = 'durable' | 'consumable' | 'currency' | 'bundle' | 'pass';
+export type MicrotransactionProductType = 'durable' | 'consumable' | 'currency' | 'bundle' | 'pass' | 'chance';
 export type MicrotransactionCurrency = 'USD' | 'EUR' | 'GBP' | 'CAD' | 'AUD' | 'JPY' | 'BRL' | 'INR' | 'KRW';
 export type MicrotransactionProductStatus = 'draft' | 'active' | 'archived';
 export type MicrotransactionPaymentStatus = 'created' | 'action_required' | 'pending' | 'unknown' | 'paid' | 'failed' | 'canceled' | 'refund_pending' | 'partially_refunded' | 'refunded' | 'disputed' | 'quarantined' | 'refund_review';
@@ -20,6 +20,11 @@ export type MicrotransactionErrorCode = 'authentication_required' | 'permission_
  * `credits_confirmation_required` is 403: the request did not come from the hosted page.
  */
 export type MicrotransactionCreditsErrorCode = 'insufficient_credits' | 'credits_not_accepted' | 'wallet_frozen' | 'wallet_debt' | 'credit_price_changed' | 'credits_confirmation_required';
+/**
+ * Random items (product type 'chance'). chance_odds_changed also returns the
+ * current odds_version; insufficient_balance returns key, required and balance.
+ */
+export type MicrotransactionChanceErrorCode = 'chance_items_disabled' | 'chance_country_blocked' | 'chance_age_restricted' | 'chance_age_confirmation_required' | 'chance_odds_changed' | 'chance_payment_required' | 'insufficient_balance';
 /** How an order was paid. Also present on server-fulfillment delivery payloads. */
 export type MicrotransactionPaymentMethod = 'card' | 'glitch_credits' | 'xsolla';
 /** Why a product or checkout session cannot be paid with Glitch Credits; null when it can. */
@@ -112,6 +117,96 @@ export interface MicrotransactionGrant {
   /** Required for pass grants; 60–31536000 seconds. Durable quantity must be one. */
   duration_seconds?: number | null;
 }
+/** One reward of a random item. Its chance is weight / total weight of the pool. */
+export interface MicrotransactionChanceReward {
+  /** Stable ID, 1–60 letters, digits, '_', '.' or '-'. */
+  id: string;
+  /** Shown to players next to its odds. */
+  name: string;
+  rarity?: string | null;
+  /** Integer 1–1000000. */
+  weight: number;
+  /** Consumables, or one durable with quantity 1. No passes. */
+  grants: MicrotransactionGrant[];
+  /** Required for a durable reward: consumables given when the player already owns it. */
+  duplicate_grants?: MicrotransactionGrant[];
+  /** Server-calculated percentage, for example '5.26'. Read-only. */
+  odds_percent?: string;
+}
+/** Reward pool of a product with type 'chance'. Glitch rolls every draw on the server. */
+export interface MicrotransactionChance {
+  /** Rewards per unit bought, default 1. draws * max_per_order cannot exceed 100. */
+  draws?: number;
+  /** 2–100 rewards. */
+  rewards: MicrotransactionChanceReward[];
+  /** At least one of reward_ids within every 'after' draws. Progress carries over between purchases. */
+  guarantee?: { after: number; reward_ids: string[] } | null;
+  /** In-game currency per unit, spent with drawChance(). */
+  cost?: { key: string; quantity: number } | null;
+  /** Read-only fingerprint of the pool. Send it back as confirm_odds. */
+  odds_version?: string;
+  /** Read-only. Players must confirm they are at least this old. */
+  minimum_age?: number;
+  /** Read-only ISO countries where random items are not sold. */
+  blocked_countries?: string[];
+}
+export interface MicrotransactionChanceResult {
+  reward_id: string;
+  name: string;
+  rarity: string | null;
+  /** The guarantee forced this draw. */
+  guaranteed: boolean;
+  /** The player already owned it, so grants holds the replacement. */
+  duplicate: boolean;
+  grants: MicrotransactionGrant[];
+}
+export interface MicrotransactionChanceDraw {
+  draw_id: string;
+  product_id: string;
+  /** Null for draws paid with in-game currency. */
+  order_id: string | null;
+  environment: MicrotransactionEnvironment;
+  draws: number;
+  odds_version: string;
+  cost: { key: string; quantity: number } | null;
+  /** In the order they were drawn. */
+  results: MicrotransactionChanceResult[];
+  /** Everything credited, one total per key. */
+  grants: MicrotransactionGrant[];
+  created_at: string | null;
+}
+export interface MicrotransactionChanceDrawInput {
+  product_id: string;
+  quantity?: number;
+  /** 16–128 characters, one per tap. Reuse it on every retry; a new draw needs a new one. */
+  action_id: string;
+  environment: MicrotransactionEnvironment;
+  /** The player's ISO country. */
+  country: string;
+  /** Send true only after the player confirmed product.chance.minimum_age. */
+  confirm_age: true;
+  /** product.chance.odds_version of the odds the player was shown. */
+  confirm_odds: string;
+}
+export interface MicrotransactionChanceDrawResult {
+  draw: MicrotransactionChanceDraw;
+  replayed: boolean;
+  entitlements: MicrotransactionEntitlement[];
+}
+export interface MicrotransactionChanceHistory {
+  draws: MicrotransactionChanceDraw[];
+  guarantees: Array<{ product_id: string; draws_since_last: number; guaranteed_within: number } & Record<string, unknown>>;
+  pagination: { page: number; per_page: number; total: number; last_page: number; has_more_pages: boolean };
+}
+/** Observed results next to the published odds, for the current odds version. */
+export interface MicrotransactionChanceReport {
+  product_id: string;
+  environment: MicrotransactionEnvironment;
+  odds_version: string;
+  random_draws: number;
+  guaranteed_draws: number;
+  rewards: Array<{ id: string; name: string; published_percent: string; random_hits: number; observed_percent: string | null; guaranteed_hits: number }>;
+}
 export interface MicrotransactionProductInput {
   sku: string;
   name: string;
@@ -120,8 +215,12 @@ export interface MicrotransactionProductInput {
   status?: MicrotransactionProductStatus;
   /** Attach IDs from the existing title-authorized Media pipeline. No arbitrary media URLs. */
   media_ids?: string[];
+  /** Required, except for a random item that has chance.cost. Then send []. */
   prices: MicrotransactionPrice[];
+  /** Required, except for a random item: optional consumables every purchase includes. Then send []. */
   grants: MicrotransactionGrant[];
+  /** Required for type 'chance'; not allowed on other types. */
+  chance?: MicrotransactionChance | null;
   localizations?: Record<string, { name: string; description?: string | null }>;
   starts_at?: string | null;
   ends_at?: string | null;
@@ -311,6 +410,8 @@ export interface MicrotransactionReadiness {
   integration_verified?: boolean;
   blockers: string[];
   providers: MicrotransactionProvider[];
+  /** Random-item facts. Absent on older backends. */
+  chance_items?: { enabled: boolean; platform_enabled: boolean; blocked_countries: string[]; minimum_age: number; policy: string };
   commission_basis_points: 1200;
 }
 export interface MicrotransactionFramePolicy { frame_ancestors: string[]; expires_at: string | null; }
@@ -333,6 +434,10 @@ export interface MicrotransactionSettingsInput {
    * Games need no integration changes either way.
    */
   accept_glitch_credits?: boolean;
+  /** Sell random items (type 'chance'). Default false. Turning it on also needs accept_chance_policy. */
+  chance_items_enabled?: boolean;
+  /** Send true with chance_items_enabled: true after the developer accepted readiness.chance_items.policy. */
+  accept_chance_policy?: boolean;
   /** @deprecated Ignored compatibility field. Authorized title editors save directly; actual provider/sales restrictions remain. */
   confirm?: boolean;
 }
@@ -345,7 +450,7 @@ export interface MicrotransactionCreditsSettingsInfo {
   /** Whether Glitch has enabled credits in the live environment. */
   live_enabled: boolean;
 }
-export interface MicrotransactionSettings extends Omit<Required<MicrotransactionSettingsInput>, 'confirm' | 'accept_glitch_credits'> {
+export interface MicrotransactionSettings extends Omit<Required<MicrotransactionSettingsInput>, 'confirm' | 'accept_glitch_credits' | 'chance_items_enabled' | 'accept_chance_policy'> {
   title_id: string;
   branding: MicrotransactionBranding;
   integration_verified: boolean;
@@ -357,6 +462,8 @@ export interface MicrotransactionSettings extends Omit<Required<Microtransaction
   accept_glitch_credits?: boolean;
   /** Absent on older backends. */
   credits?: MicrotransactionCreditsSettingsInfo;
+  /** Absent on older backends. */
+  chance_items_enabled?: boolean;
 }
 export interface MicrotransactionCatalog {
   title: { id: string; name: string };
@@ -422,6 +529,8 @@ export interface MicrotransactionOrder {
   payment_method?: MicrotransactionPaymentMethod;
   /** Credits spent when payment_method is 'glitch_credits'. */
   credits_spent?: number | null;
+  /** What a paid random item gave. Null or absent for other products and unpaid orders. */
+  chance?: MicrotransactionChanceDraw | null;
   created_at: string;
   paid_at: string | null;
   refunded_minor: number;
@@ -559,6 +668,10 @@ export interface MicrotransactionCheckoutInput {
    * returns 409 credit_price_changed with the current price; show it and ask again.
    */
   confirm_credit_price?: number;
+  /** GLITCH-HOSTED CHECKOUT PAGE ONLY. Required for a random item: the player confirmed the minimum age. */
+  confirm_age?: true;
+  /** GLITCH-HOSTED CHECKOUT PAGE ONLY. Required for a random item: the odds_version shown to the player. */
+  confirm_odds?: string;
 }
 export interface MicrotransactionCheckoutResult {
   order: MicrotransactionOrder;
@@ -826,6 +939,17 @@ class Microtransactions {
   }
   /** Atomic tracked spending. Reuse action_id for retries; a new gameplay action needs a new ID. */
   static consume(title_id: string, data: MicrotransactionConsumeInput, options?: MicrotransactionRequestOptions) { return this.call<{ entitlement: MicrotransactionEntitlement; replayed: boolean }>('consume', title_id, data, {}, undefined, options); }
+  /**
+   * Spend in-game currency the player holds on a random item with chance.cost.
+   * Glitch spends, rolls and credits the rewards in one step. Show every reward
+   * with odds_percent and get the age confirmation first. Items sold for money
+   * use the normal checkout instead; read order.chance after the handoff.
+   */
+  static drawChance(title_id: string, data: MicrotransactionChanceDrawInput, options?: MicrotransactionRequestOptions) { return this.call<MicrotransactionChanceDrawResult>('drawChance', title_id, data, {}, undefined, options); }
+  /** The signed-in player's own draws and guarantee progress. */
+  static listMyChanceDraws(title_id: string, params?: MicrotransactionMyPurchasesFilters, options?: MicrotransactionRequestOptions) { return this.call<MicrotransactionChanceHistory>('myChanceDraws', title_id, undefined, {}, params, options); }
+  /** Admin: compare real draw results with the published odds. */
+  static chanceReport(title_id: string, product_id: string, params?: MicrotransactionEnvironmentFilter, options?: MicrotransactionRequestOptions) { return this.call<MicrotransactionChanceReport>('chanceReport', title_id, undefined, { product_id }, params, options); }
   /** Owning user asks support to review a refund. This does not execute payment reversal. */
   static requestRefund(title_id: string, data: { order_id: string; reason: string }, options?: MicrotransactionRequestOptions) { return this.call<MicrotransactionRefundRequest>('requestRefund', title_id, data, {}, undefined, options); }
   /** Trusted title server with commerce:fulfill or admin JWT acknowledges the immutable event. */

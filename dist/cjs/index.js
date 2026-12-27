@@ -41353,6 +41353,9 @@ var MicrotransactionsRoute = /** @class */ (function () {
         entitlements: { url: '/titles/{title_id}/microtransactions/entitlements', method: HTTP_METHODS.GET },
         myPurchases: { url: '/titles/{title_id}/microtransactions/me/purchases', method: HTTP_METHODS.GET },
         consume: { url: '/titles/{title_id}/microtransactions/consume', method: HTTP_METHODS.POST },
+        drawChance: { url: '/titles/{title_id}/microtransactions/chance-draws', method: HTTP_METHODS.POST },
+        myChanceDraws: { url: '/titles/{title_id}/microtransactions/me/chance-draws', method: HTTP_METHODS.GET },
+        chanceReport: { url: '/titles/{title_id}/microtransactions/products/{product_id}/chance-report', method: HTTP_METHODS.GET },
         requestRefund: { url: '/titles/{title_id}/microtransactions/refund-requests', method: HTTP_METHODS.POST },
         acknowledgeDelivery: { url: '/titles/{title_id}/microtransactions/deliveries/{delivery_id}/acknowledge', method: HTTP_METHODS.POST },
         mcpCapabilities: { url: '/mcp/v1/titles/{title_id}/microtransactions/capabilities', method: HTTP_METHODS.GET },
@@ -41524,6 +41527,17 @@ var Microtransactions = /** @class */ (function () {
     };
     /** Atomic tracked spending. Reuse action_id for retries; a new gameplay action needs a new ID. */
     Microtransactions.consume = function (title_id, data, options) { return this.call('consume', title_id, data, {}, undefined, options); };
+    /**
+     * Spend in-game currency the player holds on a random item with chance.cost.
+     * Glitch spends, rolls and credits the rewards in one step. Show every reward
+     * with odds_percent and get the age confirmation first. Items sold for money
+     * use the normal checkout instead; read order.chance after the handoff.
+     */
+    Microtransactions.drawChance = function (title_id, data, options) { return this.call('drawChance', title_id, data, {}, undefined, options); };
+    /** The signed-in player's own draws and guarantee progress. */
+    Microtransactions.listMyChanceDraws = function (title_id, params, options) { return this.call('myChanceDraws', title_id, undefined, {}, params, options); };
+    /** Admin: compare real draw results with the published odds. */
+    Microtransactions.chanceReport = function (title_id, product_id, params, options) { return this.call('chanceReport', title_id, undefined, { product_id: product_id }, params, options); };
     /** Owning user asks support to review a refund. This does not execute payment reversal. */
     Microtransactions.requestRefund = function (title_id, data, options) { return this.call('requestRefund', title_id, data, {}, undefined, options); };
     /** Trusted title server with commerce:fulfill or admin JWT acknowledges the immutable event. */

@@ -194,11 +194,12 @@ global connector credentials or broaden permissions as a runtime workaround.
    currencies are USD/EUR/GBP/CAD/AUD/JPY/BRL/INR/KRW; provider coverage can be
    narrower. Each price is 1–100000 minor units, with country `US` or `*` fallback.
    Provider-specific purchase minima are checked separately (sandbox USD: 50).
-4. Product types are durable, consumable, currency, bundle or pass. Grants have
+4. Product types are durable, consumable, currency, bundle, pass or chance (random
+   items, see below). Grants have
    a stable key, quantity and kind. Durable quantity is one. Pass requires
    `duration_seconds` between 60 and 31536000, with no active stacking. Existing
    purchased grants cannot be changed in place: create a new SKU. No recurring
-   subscriptions, gifts, paid random loot, cash-out or cross-game wallet support.
+   subscriptions, gifts, cash-out or cross-game wallet support.
 5. Configure the exact game origin, regions/currencies, support contact and
    game name/accent/logo with `updateSettings`. The fixed commission is 1200bp
    (12%) of discounted pre-tax subtotal. Actual provider costs are separate.
@@ -773,6 +774,51 @@ The hosted page (not games) pays with `checkout(titleId, sessionId,
 confirm_credit_price }, { checkoutToken })`. The backend refuses this body unless
 it comes from the Glitch frontend origin with the player's JWT
 (`403 credits_confirmation_required`).
+
+## Random items (summons, chests, dice rolls)
+
+A product with `type: "chance"` gives random rewards from a published pool. Glitch rolls every
+draw on the server, so the game never decides a result.
+
+1. The developer turns it on once: `chance_items_enabled: true` with `accept_chance_policy: true`
+   in settings. Rewards must stay in the game: no cash value, no trading, no cash-out, no
+   real-world prizes. The developer stays responsible for the age rating and for local law.
+2. The product carries `chance`: `draws` per unit (10 for a 10x summon), 2–100 `rewards` with a
+   `weight`, an optional `guarantee` (pity: one of `reward_ids` within every `after` draws,
+   carried over between purchases) and an optional in-game currency `cost`. A permanent reward
+   needs `duplicate_grants`, given when the player already owns it. `grants` are optional
+   consumables that every purchase includes. `prices` can be empty when `cost` is set.
+3. The catalog returns the pool with `odds_percent` per reward plus `odds_version`,
+   `minimum_age` and `blocked_countries`. Show every reward and its odds before any purchase.
+
+**Paid with money or Glitch Credits:** open the normal Glitch checkout. It shows the odds and
+asks the player to confirm their age. After the verified handoff read the order:
+`chance.results` lists each reward in the order it was drawn. Animate those results.
+
+**Paid with in-game currency the player holds:** call `drawChance`:
+
+```ts
+const response = await Glitch.api.Microtransactions.drawChance(titleId, {
+  product_id: product.id,
+  quantity: 1,
+  action_id: actionId, // crypto.randomUUID() once per tap, reused on retries
+  environment: 'sandbox',
+  country: 'US',
+  confirm_age: true, // only after the player confirmed product.chance.minimum_age
+  confirm_odds: product.chance.odds_version,
+}, { playerToken });
+const { draw, entitlements } = response.data.data; // draw.results is what to animate
+```
+
+Glitch spends the currency and credits the rewards together. A retry with the same `action_id`
+returns the same results with `replayed: true`. Replace local inventory with `entitlements`.
+
+Handle these codes: `chance_odds_changed` (reload the catalog, show the new odds, ask again),
+`chance_country_blocked`, `chance_age_restricted`, `chance_age_confirmation_required`,
+`chance_items_disabled`, `chance_payment_required` and `insufficient_balance`. Random items are
+not sold in `blocked_countries` (Belgium and Brazil today); the rest of the shop keeps selling
+there. `listMyChanceDraws` returns the player's own draws and guarantee progress, and
+`chanceReport` (admin) compares real results with the published odds.
 
 ## Gameplay, refunds and failures
 
