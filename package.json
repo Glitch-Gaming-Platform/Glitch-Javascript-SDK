@@ -1,6 +1,6 @@
 {
   "name": "glitch-javascript-sdk",
-  "version": "5.7.0",
+  "version": "5.7.1",
   "description": "Javascript SDK for Glitch",
   "publishConfig": {
     "access": "public"

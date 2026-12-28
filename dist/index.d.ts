@@ -4241,6 +4241,11 @@ interface GameMonetizationSettings {
     rental_duration_hours: number;
     is_subscription_eligible: boolean;
     /**
+     * Free-to-play games: everyone plays free with ads and a Glitch subscription
+     * removes the ads. Requires is_subscription_eligible and no premium or rental price.
+     */
+    subscription_removes_ads?: boolean;
+    /**
      * Lock the production build until the player buys the game, or subscribes to
      * Glitch Pass when is_subscription_eligible is true. No free trial applies;
      * demo and playtest builds stay free. Requires a valid premium price and
