@@ -340,6 +340,41 @@ class Campaigns {
         return Requests.processRoute(CampaignsRoute.routes.markInfluencerCampaignIncomplete, data, { campaign_id: campaign_id, user_id: user_id }, params);
     }
 
+    /** The signed-in creator's tracking links, posts, sign-ups, plays and earnings in every campaign. */
+    public static myInfluencerResults<T>(params?: Record<string, any>): AxiosPromise<Response<T>> {
+        return Requests.processRoute(CampaignsRoute.routes.myInfluencerResults, undefined, undefined, params);
+    }
+
+    /** One creator's results in one campaign, for that creator ('me') or a campaign manager. */
+    public static influencerResults<T>(campaign_id: string, user_id: string, params?: Record<string, any>): AxiosPromise<Response<T>> {
+        return Requests.processRoute(CampaignsRoute.routes.influencerResults, undefined, { campaign_id: campaign_id, user_id: user_id }, params);
+    }
+
+    /** Results of every approved creator in a campaign, for campaign managers. */
+    public static creatorResults<T>(campaign_id: string, params?: Record<string, any>): AxiosPromise<Response<T>> {
+        return Requests.processRoute(CampaignsRoute.routes.campaignCreatorResults, undefined, { campaign_id: campaign_id }, params);
+    }
+
+    /** Credit the signed-in player to the creator whose tracking link they followed. Safe to repeat. */
+    public static claimInfluencerReferral<T>(click_ids: string[], params?: Record<string, any>): AxiosPromise<Response<T>> {
+        return Requests.processRoute(CampaignsRoute.routes.claimInfluencerReferral, { click_ids: click_ids }, undefined, params);
+    }
+
+    /** Proposed creator terms: all of them for a campaign manager, their own for a creator. */
+    public static listTermProposals<T>(campaign_id: string, params?: Record<string, any>): AxiosPromise<Response<T>> {
+        return Requests.processRoute(CampaignsRoute.routes.listTermProposals, undefined, { campaign_id: campaign_id }, params);
+    }
+
+    /** Propose different terms as an invited or joined creator. They apply once the developer accepts. */
+    public static proposeTerms<T>(campaign_id: string, data: { terms: Record<string, any>, message?: string }, params?: Record<string, any>): AxiosPromise<Response<T>> {
+        return Requests.processRoute(CampaignsRoute.routes.proposeTerms, data, { campaign_id: campaign_id }, params);
+    }
+
+    /** Accept or decline a creator's proposed terms as a campaign manager, or withdraw your own. */
+    public static answerTermProposal<T>(campaign_id: string, proposal_id: string, decision: 'accept' | 'decline' | 'withdraw', data: { note?: string } = {}, params?: Record<string, any>): AxiosPromise<Response<T>> {
+        return Requests.processRoute(CampaignsRoute.routes.answerTermProposal, data, { campaign_id: campaign_id, proposal_id: proposal_id, decision: decision }, params);
+    }
+
     /**
      * Get all the links associated with an influencer's campaign.
      * 
