@@ -1983,7 +1983,7 @@ declare class Communities {
 }
 
 /** Human-readable earning categories returned by influencer payout APIs. */
-type InfluencerPayoutSourceType = "campaign_compensation" | "ad_revenue_share" | "subscription_residual" | "manual_adjustment";
+type InfluencerPayoutSourceType = "campaign_compensation" | "ad_revenue_share" | "microtransaction_revenue_share" | "subscription_residual" | "manual_adjustment";
 /** Auditable metrics and creator-content attribution attached to a payout. */
 interface InfluencerPayoutBreakdown {
     label?: string;
@@ -5413,6 +5413,25 @@ declare class Campaigns {
      * @returns Promise
      */
     static markInfluencerCampaignIncomplete<T>(campaign_id: string, user_id: string, data: object, params?: Record<string, any>): AxiosPromise<Response<T>>;
+    /** The signed-in creator's tracking links, posts, sign-ups, plays and earnings in every campaign. */
+    static myInfluencerResults<T>(params?: Record<string, any>): AxiosPromise<Response<T>>;
+    /** One creator's results in one campaign, for that creator ('me') or a campaign manager. */
+    static influencerResults<T>(campaign_id: string, user_id: string, params?: Record<string, any>): AxiosPromise<Response<T>>;
+    /** Results of every approved creator in a campaign, for campaign managers. */
+    static creatorResults<T>(campaign_id: string, params?: Record<string, any>): AxiosPromise<Response<T>>;
+    /** Credit the signed-in player to the creator whose tracking link they followed. Safe to repeat. */
+    static claimInfluencerReferral<T>(click_ids: string[], params?: Record<string, any>): AxiosPromise<Response<T>>;
+    /** Proposed creator terms: all of them for a campaign manager, their own for a creator. */
+    static listTermProposals<T>(campaign_id: string, params?: Record<string, any>): AxiosPromise<Response<T>>;
+    /** Propose different terms as an invited or joined creator. They apply once the developer accepts. */
+    static proposeTerms<T>(campaign_id: string, data: {
+        terms: Record<string, any>;
+        message?: string;
+    }, params?: Record<string, any>): AxiosPromise<Response<T>>;
+    /** Accept or decline a creator's proposed terms as a campaign manager, or withdraw your own. */
+    static answerTermProposal<T>(campaign_id: string, proposal_id: string, decision: 'accept' | 'decline' | 'withdraw', data?: {
+        note?: string;
+    }, params?: Record<string, any>): AxiosPromise<Response<T>>;
     /**
      * Get all the links associated with an influencer's campaign.
      *

@@ -82,6 +82,11 @@ supports the player flow; SDK4 management is separate. The guide documents exact
 hosted HTTPS versus local/testing origins, optional integration evidence, the
 published-version compatibility tests and the SDK 4.0.1 follow-up.
 
+**Creator results and terms** (SDK 5.7.0): `Glitch.api.Campaigns.myInfluencerResults`,
+`influencerResults` and `creatorResults` return clicks, sign-ups, plays and earnings per
+tracking link and post. `listTermProposals`, `proposeTerms` and `answerTermProposal`
+let creators and developers negotiate terms.
+
 **Random items** (SDK 5.6.0): summons, chests and dice rolls with published odds.
 Glitch picks the rewards on the server. Use
 `Glitch.api.Microtransactions.createCheckoutSession` to sell a `chance` product, or

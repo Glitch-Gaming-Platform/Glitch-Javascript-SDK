@@ -31612,6 +31612,13 @@ var CampaignsRoute = /** @class */ (function () {
         deleteInfluencerCampaign: { url: '/campaigns/{campaign_id}/influencers/{user_id}', method: HTTP_METHODS.DELETE },
         markInfluencerCampaignComplete: { url: '/campaigns/{campaign_id}/influencers/{user_id}/setComplete', method: HTTP_METHODS.POST },
         markInfluencerCampaignIncomplete: { url: '/campaigns/{campaign_id}/influencers/{user_id}/setIncomplete', method: HTTP_METHODS.POST },
+        myInfluencerResults: { url: '/influencers/me/results', method: HTTP_METHODS.GET },
+        influencerResults: { url: '/campaigns/{campaign_id}/influencers/{user_id}/results', method: HTTP_METHODS.GET },
+        campaignCreatorResults: { url: '/campaigns/{campaign_id}/creator-results', method: HTTP_METHODS.GET },
+        claimInfluencerReferral: { url: '/influencers/referrals/claim', method: HTTP_METHODS.POST },
+        listTermProposals: { url: '/campaigns/{campaign_id}/term-proposals', method: HTTP_METHODS.GET },
+        proposeTerms: { url: '/campaigns/{campaign_id}/term-proposals', method: HTTP_METHODS.POST },
+        answerTermProposal: { url: '/campaigns/{campaign_id}/term-proposals/{proposal_id}/{decision}', method: HTTP_METHODS.POST },
         listInfluencerCampaignLinks: { url: '/campaigns/{campaign_id}/influencers/{user_id}/links', method: HTTP_METHODS.GET },
         listInfluencerCampaignLinkClicks: { url: '/campaigns/{campaign_id}/influencers/{user_id}/linkClicks', method: HTTP_METHODS.GET },
         listCampaignMentions: { url: '/campaigns/{campaign_id}/mentions', method: HTTP_METHODS.GET },
@@ -31995,6 +32002,35 @@ var Campaigns = /** @class */ (function () {
      */
     Campaigns.markInfluencerCampaignIncomplete = function (campaign_id, user_id, data, params) {
         return Requests.processRoute(CampaignsRoute.routes.markInfluencerCampaignIncomplete, data, { campaign_id: campaign_id, user_id: user_id }, params);
+    };
+    /** The signed-in creator's tracking links, posts, sign-ups, plays and earnings in every campaign. */
+    Campaigns.myInfluencerResults = function (params) {
+        return Requests.processRoute(CampaignsRoute.routes.myInfluencerResults, undefined, undefined, params);
+    };
+    /** One creator's results in one campaign, for that creator ('me') or a campaign manager. */
+    Campaigns.influencerResults = function (campaign_id, user_id, params) {
+        return Requests.processRoute(CampaignsRoute.routes.influencerResults, undefined, { campaign_id: campaign_id, user_id: user_id }, params);
+    };
+    /** Results of every approved creator in a campaign, for campaign managers. */
+    Campaigns.creatorResults = function (campaign_id, params) {
+        return Requests.processRoute(CampaignsRoute.routes.campaignCreatorResults, undefined, { campaign_id: campaign_id }, params);
+    };
+    /** Credit the signed-in player to the creator whose tracking link they followed. Safe to repeat. */
+    Campaigns.claimInfluencerReferral = function (click_ids, params) {
+        return Requests.processRoute(CampaignsRoute.routes.claimInfluencerReferral, { click_ids: click_ids }, undefined, params);
+    };
+    /** Proposed creator terms: all of them for a campaign manager, their own for a creator. */
+    Campaigns.listTermProposals = function (campaign_id, params) {
+        return Requests.processRoute(CampaignsRoute.routes.listTermProposals, undefined, { campaign_id: campaign_id }, params);
+    };
+    /** Propose different terms as an invited or joined creator. They apply once the developer accepts. */
+    Campaigns.proposeTerms = function (campaign_id, data, params) {
+        return Requests.processRoute(CampaignsRoute.routes.proposeTerms, data, { campaign_id: campaign_id }, params);
+    };
+    /** Accept or decline a creator's proposed terms as a campaign manager, or withdraw your own. */
+    Campaigns.answerTermProposal = function (campaign_id, proposal_id, decision, data, params) {
+        if (data === void 0) { data = {}; }
+        return Requests.processRoute(CampaignsRoute.routes.answerTermProposal, data, { campaign_id: campaign_id, proposal_id: proposal_id, decision: decision }, params);
     };
     /**
      * Get all the links associated with an influencer's campaign.

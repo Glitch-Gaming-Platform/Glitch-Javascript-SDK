@@ -1,7 +1,7 @@
 import Response from "../util/Response";
 import { AxiosPromise } from "axios";
 /** Human-readable earning categories returned by influencer payout APIs. */
-export type InfluencerPayoutSourceType = "campaign_compensation" | "ad_revenue_share" | "subscription_residual" | "manual_adjustment";
+export type InfluencerPayoutSourceType = "campaign_compensation" | "ad_revenue_share" | "microtransaction_revenue_share" | "subscription_residual" | "manual_adjustment";
 /** Auditable metrics and creator-content attribution attached to a payout. */
 export interface InfluencerPayoutBreakdown {
     label?: string;
