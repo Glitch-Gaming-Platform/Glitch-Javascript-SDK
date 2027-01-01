@@ -3804,7 +3804,10 @@ declare class SocialPosts {
     /**
      * Create a social media post.
      *
-     * media_id attaches one media item. For YouTube posts, youtube_playlist_ids (ids from
+     * media_id attaches one media item. media_type chooses where a Facebook or Instagram post
+     * appears: FEED (default), STORY, or REEL (Instagram only). A story holds one image or one
+     * 3 to 60 second video, ideally 1080x1920, disappears after 24 hours and shows no caption,
+     * so content is optional for it. For YouTube posts, youtube_playlist_ids (ids from
      * Scheduler.getYouTubePlaylists) adds the video to playlists once it is published, and
      * youtube_privacy_status is public, unlisted or private.
      *
@@ -7685,6 +7688,9 @@ declare class Scheduler {
     static searchUpdates<T>(scheduler_id: string, params?: Record<string, any>): AxiosPromise<Response<T>>;
     /**
      * Create a new title update for a promotion schedule.
+     *
+     * facebook_media_type (FEED or STORY) and instagram_media_type (FEED, STORY or REEL) choose
+     * where the posts made from this update appear.
      *
      * @see https://api.glitch.fun/api/documentation#/Scheduler/createTitleUpdate
      *

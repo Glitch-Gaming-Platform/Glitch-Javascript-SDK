@@ -271,6 +271,9 @@ declare class Scheduler {
     /**
      * Create a new title update for a promotion schedule.
      *
+     * facebook_media_type (FEED or STORY) and instagram_media_type (FEED, STORY or REEL) choose
+     * where the posts made from this update appear.
+     *
      * @see https://api.glitch.fun/api/documentation#/Scheduler/createTitleUpdate
      *
      * @param scheduler_id The ID of the promotion schedule.

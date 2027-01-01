@@ -82,6 +82,11 @@ supports the player flow; SDK4 management is separate. The guide documents exact
 hosted HTTPS versus local/testing origins, optional integration evidence, the
 published-version compatibility tests and the SDK 4.0.1 follow-up.
 
+**Facebook and Instagram stories**: pass `media_type: 'STORY'` to `SocialPosts.create` or
+`SocialPosts.update`, or `facebook_media_type` / `instagram_media_type` to
+`Scheduler.createUpdate`. A story holds one image or one 3 to 60 second video and shows no
+caption. This is handled by the API, so any SDK version can send it.
+
 **Creator results and terms** (SDK 5.7.0): `Glitch.api.Campaigns.myInfluencerResults`,
 `influencerResults` and `creatorResults` return clicks, sign-ups, plays and earnings per
 tracking link and post. `listTermProposals`, `proposeTerms` and `answerTermProposal`
